@@ -103,7 +103,7 @@ perception, memory, and action selection, or implement a WebRTC client for an
 existing harness. It does not require the model to return cursor coordinates or
 make a new decision for every frame.
 
-`controls` offers `moveTo(x,y)`,
+`controls` offers `moveTo(x,y)`, `mouseMove(dx,dy)`,
 `mouseDown(x,y,button="left")`, `mouseUp(x,y,button="left")`,
 `keyDown("KeyW")`, `keyUp("KeyW")`, `write(text)`,
 `scroll(x,y,deltaY,deltaX=0)` and `releaseAll()`. All coordinates are normalized
@@ -131,6 +131,32 @@ send `mouseDown` followed by `mouseUp` at the same position. For a drag, send
 `mouseDown` at the start, `moveTo` while the button stays down, and `mouseUp` at
 the destination. The button commands carry their own reliable coordinates.
 Intermediate `moveTo` packets can be dropped or arrive out of order.
+
+`mouseMove(dx,dy)` is a relative mouse move, for turning a camera. `dx` and
+`dy` are per-mille of the game surface: 1000 is one full width (or height),
+so `mouseMove(250, 0)` moves a quarter of the width to the right. Each value is
+a finite number within ±1000; fractions are allowed. When the game holds pointer
+lock (first-person and other mouse-look games), the page delivers the move as
+raw `movementX`/`movementY` pixels with no clamping, so the camera can keep
+turning in one direction for as long as the agent keeps sending moves.
+Sub-pixel remainders carry over to the next move. Without pointer lock, the
+page moves the pointer by the same amount and keeps it on the surface, exactly
+as `moveTo` would to that clamped point. In both cases the page's agent pointer
+ends at the same clamped point, so track it as
+`x = min(1, max(0, x + dx / 1000))` (and the same for `y`) whether or not the
+game holds pointer lock, and give button commands that position: on a locked
+game a button command at another position also turns the camera by the
+difference. `moveTo` is unchanged: on a locked game the page still turns
+each absolute move into the difference from the previous pointer, which stops
+turning once the commanded pointer reaches an edge. Prefer `mouseMove` for
+mouse-look; use `moveTo` (and the button commands' own coordinates) for menus.
+
+`mouseMove` is an optional capability. Send it only when the page lists it in
+`context.capabilities`; pages from before this action do not, and they reject it
+(the Python `Controls` raises before sending). Unlike `moveTo`, it travels on the
+reliable, ordered `actions` channel, because a lost relative move cannot be
+corrected by the next one. It counts toward the 16-action queue, so send one
+move per small time step rather than dozens at once.
 
 The v1 shortcuts `click`, `press`, and `dragTo` are **deprecated**. Existing
 clients can still send them when the surface advertises them. Update policies
@@ -174,7 +200,8 @@ Every message has `v: "arena.webrtc-control.v1"`, `sessionId`, and `type`.
    trickled browser candidates. WebSocket remains open for lifecycle teardown.
 3. Browser creates `motion` with `ordered:false,maxRetransmits:0` and `actions`
    with `ordered:true` and normal reliable delivery. Motion carries only
-   `moveTo`; all other actions use `actions`.
+   `moveTo`; all other actions use `actions`, including the relative
+   `mouseMove`.
 4. Browser sends `context` on `actions` when channels open, on task/ownership
    changes, and about every 250 ms. Fields are `taskToken`, `generation`,
    `active`, `expiresAtMs`, `nowMs`, `nonce`, `capabilities`. Times use the
@@ -212,6 +239,13 @@ Example input on the reliable channel:
 
 ```json
 {"v":"arena.webrtc-control.v1","sessionId":"opaque-session","type":"input","sequence":3,"taskToken":"opaque-task","generation":1,"expiresAtMs":14500,"action":{"type":"mouseDown","x":0.5,"y":0.5,"button":"left"}}
+```
+
+A relative move, also on the reliable channel (only when `capabilities` lists
+`mouseMove`):
+
+```json
+{"v":"arena.webrtc-control.v1","sessionId":"opaque-session","type":"input","sequence":4,"taskToken":"opaque-task","generation":1,"expiresAtMs":14500,"action":{"type":"mouseMove","dx":120,"dy":-8.5}}
 ```
 
 The browser is the final validator. It rejects wrong sessions/tasks/generations,
@@ -314,11 +348,14 @@ capture-to-action latency or prove that the game applied an action.
 Pixel Duel agent registration selects **Live video WebRTC** or **Legacy relay**;
 only a signed agent seat configured for `arena.webrtc-control.v1` uses this path.
 Its capabilities are `moveTo`, `mouseDown`, `mouseUp`, `keyDown`, `keyUp` and
-`releaseAll`. The host samples held control state on game ticks, so a press and
+`releaseAll`; it does not advertise `mouseMove` yet. The host samples held control state on game ticks, so a press and
 release between ticks can be missed. The WebRTC path
 draws directly to the visible seat canvas without a JPEG upload/decode loop.
 
 Native adapters use the availability allowlist in `app/remote-control/surfaces.ts`.
+Every `/play` game frame and the desktop advertise `mouseMove` (the desktop has no
+pointer lock, so it always moves the clamped pointer). The cooperative companion
+does not advertise it yet: its runtime reads absolute pointer moves only.
 The shared `/play` workspace forwards synthetic pointer and keyboard events only
 inside its same-origin game frame. Its adapter does not establish browser
 acceptance for every imported runtime. A native OS executor would require an

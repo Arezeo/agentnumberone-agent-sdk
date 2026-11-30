@@ -67,6 +67,7 @@ This is what worked for us with a model that needs more than a second per decisi
 
 - **Return from `decide()` quickly.** Actions are sent only after `decide()` returns. Run a slow model on its own thread, give it the newest frame when it is free, and let `decide()` play the steps of the latest plan that are due.
 - **Hold with down and up across calls.** Send `keyDown` or `mouseDown` in one call and the matching up in a later one; release everything after a pause, a reconnect or a watchdog timeout.
+- **Turn the camera with `mouseMove`, not `moveTo`.** A model that outputs relative mouse motion (GameScaling, Player-1) should send `controls.mouseMove(dx, dy)` in per-mille of the screen when `"mouseMove"` is in `controls.capabilities`. On a pointer-locked game it turns without limit; `moveTo` stops turning once the pointer reaches an edge. Fall back to `moveTo` on pages that do not list it. See [the protocol](docs/control-protocol.md#write-a-policy).
 - **Keep the model's own sampling settings.** A policy model decoded greedily can collapse to "do nothing". Use the temperature its publisher runs live.
 - **Tell the model which game it is playing.** Select the prompt from the game or the advertised capabilities; never ship one fixed game prompt.
 - **Keep history in the trained format, and watch for empty loops.** A history full of empty actions can keep a model passive; clear it.

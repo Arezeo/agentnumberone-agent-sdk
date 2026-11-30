@@ -12,6 +12,8 @@ MAX_INSTRUCTION_CHARS = 500
 MAX_AGENT_TEXT_CHARS = 1000
 MAX_TEXT_MESSAGE_BYTES = 4096
 TEXT_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+# Largest |dx| or |dy| of one relative mouseMove: one full surface width or height.
+MAX_MOUSE_MOVE = 1000
 
 
 def js_length(text):
@@ -100,6 +102,19 @@ class Controls:
 
     def moveTo(self, x, y):
         self._add("moveTo", x=unit(x), y=unit(y))
+
+    def mouseMove(self, dx, dy):
+        """Relative move in per-mille of the game surface (1000 = one full width/height).
+
+        On a pointer-locked game the page sends raw movementX/Y with no clamp, so the
+        camera keeps turning. Either way the page's pointer moves by the same amount, kept
+        on the surface: track x = min(1, max(0, x + dx / 1000)) and give button commands
+        that position. Optional: only pages that list "mouseMove" in their capabilities
+        accept it.
+        """
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > MAX_MOUSE_MOVE for v in (dx, dy)):
+            raise ValueError("Relative moves must be finite and within ±1000.")
+        self._add("mouseMove", dx=dx, dy=dy)
 
     def click(self, x, y, button="left"):
         """Deprecated. Use mouseDown and mouseUp at the click position."""
