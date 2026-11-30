@@ -138,11 +138,15 @@ so `mouseMove(250, 0)` moves a quarter of the width to the right. Each value is
 a finite number within ±1000; fractions are allowed. When the game holds pointer
 lock (first-person and other mouse-look games), the page delivers the move as
 raw `movementX`/`movementY` pixels with no clamping, so the camera can keep
-turning in one direction for as long as the agent keeps sending moves. The
-locked pointer itself stays where it is, as in a browser. Sub-pixel remainders
-carry over to the next move. Without pointer lock, the page moves the pointer
-by the same amount and keeps it on the surface, exactly as `moveTo` would to
-that clamped point. `moveTo` is unchanged: on a locked game the page still turns
+turning in one direction for as long as the agent keeps sending moves.
+Sub-pixel remainders carry over to the next move. Without pointer lock, the
+page moves the pointer by the same amount and keeps it on the surface, exactly
+as `moveTo` would to that clamped point. In both cases the page's agent pointer
+ends at the same clamped point, so track it as
+`x = min(1, max(0, x + dx / 1000))` (and the same for `y`) whether or not the
+game holds pointer lock, and give button commands that position: on a locked
+game a button command at another position also turns the camera by the
+difference. `moveTo` is unchanged: on a locked game the page still turns
 each absolute move into the difference from the previous pointer, which stops
 turning once the commanded pointer reaches an edge. Prefer `mouseMove` for
 mouse-look; use `moveTo` (and the button commands' own coordinates) for menus.
