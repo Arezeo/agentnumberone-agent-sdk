@@ -86,6 +86,19 @@ class SDKTests(unittest.TestCase):
         with self.assertRaises(ValueError): controls.write("a" * 129)
         with self.assertRaises(ValueError): controls.scroll(0, 0, 2001)
 
+    def test_relative_mouse_move_is_bounded_and_only_sent_when_advertised(self):
+        controls = Controls(["moveTo", "mouseMove"])
+        controls.mouseMove(250, -12.5)
+        controls.mouseMove(-1000, 1000)
+        self.assertEqual(controls.actions, [
+            {"type": "mouseMove", "dx": 250, "dy": -12.5},
+            {"type": "mouseMove", "dx": -1000, "dy": 1000},
+        ])
+        for bad in (float("nan"), float("inf"), 1000.5, -1001, True, "5"):
+            with self.assertRaises(ValueError): controls.mouseMove(bad, 0)
+        # Pages from before mouseMove never list it, so an old page is never sent one.
+        with self.assertRaises(ValueError): Controls(["moveTo", "mouseDown", "mouseUp"]).mouseMove(10, 0)
+
     def test_deprecated_v1_shortcuts_warn_and_keep_their_wire_contract(self):
         controls = Controls(["click", "press", "dragTo"])
         with self.assertWarnsRegex(DeprecationWarning, "click is deprecated"):
@@ -251,6 +264,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             controls.mouseDown(.3, .4)
             controls.mouseUp(.3, .4)
             controls.moveTo(.5, .6)
+            controls.mouseMove(40, -3)
 
         class Channel:
             readyState = "open"
@@ -261,11 +275,13 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         agent = AgentSession(policy)
         agent.session_id, agent.validated = "test", True
         agent.channels = {label: Channel(label) for label in ("motion", "actions")}
-        agent.context = Context(dict(taskToken="task", generation=1, active=True, nowMs=100, expiresAtMs=1000, capabilities=["mouseDown", "mouseUp", "moveTo"]))
+        agent.context = Context(dict(taskToken="task", generation=1, active=True, nowMs=100, expiresAtMs=1000, capabilities=["mouseDown", "mouseUp", "moveTo", "mouseMove"]))
         agent.latest = (1, object(), time.monotonic(), agent.context.identity)
         try:
             await asyncio.sleep(.08)
-            self.assertEqual([(label, value["sequence"]) for label, value in sent], [("motion", 1), ("actions", 2), ("actions", 3), ("motion", 4)])
+            # The relative mouseMove rides the reliable actions channel: a lost delta cannot be corrected later.
+            self.assertEqual([(label, value["sequence"]) for label, value in sent], [("motion", 1), ("actions", 2), ("actions", 3), ("motion", 4), ("actions", 5)])
+            self.assertEqual(sent[-1][1]["action"], {"type": "mouseMove", "dx": 40, "dy": -3})
         finally:
             await agent.close()
 
