@@ -35,6 +35,7 @@ class LiveView:
         latest = session.latest if session else None
         selected = (session.model_input or session.policy_input) if session else None
         connected = bool(session and not session.closed and session.pc.connectionState == "connected")
+        timing = session.timing_summary(now) if connected else None
         return dict(model="Reference Python endpoint", peer_state="connected" if connected else "disconnected",
                     context_active=bool(connected and session.validated and session.context and session.context.active()),
                     received_fps=rate(session.frame_times, now) if connected else 0,
@@ -47,7 +48,10 @@ class LiveView:
                     last_model_frame=selected[0] if selected else None,
                     model_input_age_ms=(now-session.input_selected_at)*1000 if selected else None,
                     input_kind="model" if session and session.model_input else "policy",
-                    session_id=session.session_id if session else None)
+                    session_id=session.session_id if session else None,
+                    timing=timing,
+                    latency_warnings=[message for _, message in session.timing.warnings(
+                        timing, now - session.active_since)] if timing and session.active_since else [])
 
     @staticmethod
     def local_only(request):

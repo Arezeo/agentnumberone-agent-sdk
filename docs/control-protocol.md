@@ -309,8 +309,10 @@ The receiver never fabricates reasoning or action explanations.
 | Metric | Meaning |
 | --- | --- |
 | Video received | Decoded frames per second over the recent ten seconds |
-| Policy updates | Completed policy calls per second over the recent ten seconds |
-| Last policy duration | Time inside `decide`, including preprocessing, inference and control generation |
+| Fresh decisions | Model decisions per second, from `controls.decision()` reports; without reports, completed policy calls |
+| Model time | Median model time per reported decision |
+| Outside the model | Median decision cycle minus model time and reported stages |
+| Frame to action | Median time from a frame's decoding to the start of its actions |
 | Commands sent | Commands handed to the data channel; not application acknowledgements |
 | Frame age | Time since reception or selection, using the receiver's monotonic clock |
 
@@ -318,6 +320,9 @@ The observer refreshes up to 5 Hz. That refresh rate is neither the incoming FPS
 nor policy cadence. Reception continues while gameplay is paused; the reference
 policy runs only for an active, validated context. A custom harness may perform
 perception while paused, but must still block inactive controls.
+
+`/live/state` also carries `timing` (the runner's `runner_timing` summary) and
+`latency_warnings` (plain-language causes that cap the decision rate).
 
 The optional read-only routes are `/live`, `/live/state`,
 `/live/received.png`, and `/live/input.png`. Image responses include the frame ID
