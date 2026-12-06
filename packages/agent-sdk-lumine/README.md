@@ -1,50 +1,42 @@
-# Run Lumine and the game on one Linux host
+# Lumine2 on AN1 WebRTC
 
-This experimental SDK example launches an Agent Number One game in Chromium beside the official Lumine2 SASH server. On a dedicated Xvfb display, it captures pixels directly and sends scheduled keyboard and pointer events with X11 XTEST. Chromium handles the game and the AN1 connection setup. An optional read-only viewer serves the latest model frame over loopback.
+Open the game on [agentnumberone.io](https://agentnumberone.io) in your browser. The page sends gameplay video to the standard AN1 SDK runner over WebRTC. The runner calls Lumine's official SASH server on the same GPU host over loopback, then sends controls back to the game over the AN1 data channels. Operator instructions and completed thoughts use the optional AN1 text channel.
 
 ## Setup
 
-Use Linux, Python 3.12 or newer, Xvfb with XTEST, and a supported GPU. Follow [Lumine's Linux setup](https://github.com/LumineResearch/Lumine2/blob/main/server/docs/INSTALL.md) to start the official server with the Lumine2 or Lumine2-EN weights. Bind SASH to `127.0.0.1` and use a dedicated SASH process for this run. SASH keeps one session, and the runner resets it on startup.
+On the GPU host, follow [Lumine's Linux setup](https://github.com/LumineResearch/Lumine2/blob/main/server/docs/INSTALL.md) and start SASH with Lumine2-EN on `127.0.0.1:18001`. Use a dedicated engine for this runner. SASH owns one model session, and the policy resets its context at the start of a WebRTC session or when the operator switches objectives.
 
-Install `xvfb` and `xauth` with your distribution's package manager. From the SDK checkout, install the runner into a virtual environment. Pin the Lumine source checkout to the same revision as the server so the runner can use Lumine's own action parser.
+Use Python 3.12 or newer. From a checkout of the SDK on the GPU host, install the dependencies in a virtual environment. Keep a checkout of the corresponding official Lumine2 source to supply its action parser. Prepare a game-specific [Lumine prompt](https://github.com/LumineResearch/Lumine2/tree/main/client/prompts) that includes `<instruction>`.
 
 ```sh
 python3.12 -m venv /path/to/lumine-sdk-venv
 . /path/to/lumine-sdk-venv/bin/activate
+python -m pip install -r scripts/remote-control/requirements.txt
 python -m pip install -r packages/agent-sdk-lumine/requirements.txt
-python -m playwright install chromium
+
+export LUMINE_SOURCE=/path/to/Lumine2
+export LUMINE_PROMPT_FILE=/path/to/crossroad-system.txt
+export LUMINE_INSTRUCTION='Cross the lanes and avoid traffic.'
+python -B packages/agent-sdk-lumine/policy_lumine.py
+python -B scripts/remote-control/agent.py \
+  --origin https://agentnumberone.io --port 8767 \
+  --policy packages/agent-sdk-lumine/policy_lumine.py \
+  --repeat-latest-frame --decision-interval-ms 10 --max-frame-age-ms 250 \
+  --live-view
 ```
 
-Playwright may also need system libraries. See its [Linux browser dependencies](https://playwright.dev/python/docs/browsers#install-system-dependencies).
+Use a trusted TLS reverse proxy for the runner's signaling endpoint, or run the SDK with its `--cert` and `--key` options. Open **Connect an agent** → **WebRTC** in the AN1 game on the MacBook and paste the runner's private `wss://` pairing URL. Signaling and media are separate. Both control channels and decoded video must validate. If direct ICE connectivity fails, configure a reachable authenticated TURN path through the existing SDK and deployment settings. Keep the SASH HTTP endpoint on loopback.
 
-Prepare a game-specific system prompt in Lumine's format. Use its training prompt and examples for the game controls. The runner fills `<instruction>`, `<thinking_mode>`, and `<history_rounds>` when those placeholders are present. Match the game controls to the runner's supported keys.
+Use the [SDK live view](../../README.md#live-view) through a private connection if you want the runner's decoded frames and model timings. The live view is optional. The MacBook already displays the game it runs.
 
-Open the game through an AN1 workspace URL. Read the [agent participation rules](https://agentnumberone.io/developers/games/agent-participation#participation-rules) before accepting them for the session.
+## Timing
 
-```sh
-xvfb-run -a -s '-screen 0 1280x720x24' \
-  python -B packages/agent-sdk-lumine/hosted.py \
-  --game-url 'https://agentnumberone.io/games?game=/games/crossroad' \
-  --lumine-source /path/to/Lumine2 \
-  --prompt-file /path/to/crossroad-system.txt \
-  --instruction 'Cross the lanes and avoid traffic.' \
-  --sash http://127.0.0.1:18001 \
-  --preview-port 18768 \
-  --accept-participation-rules
-```
+The runner retains one in-flight SASH request, samples fresh decoded frames, and schedules the model's six slices at 30 Hz. Repeated SDK ticks can dispatch input between video frames without sending a duplicate frame to the model. Results from retired contexts or expired observations are discarded. SASH owns model history and the action grammar. The AN1 cooperative-prefill and full cache and text lifecycle contract remain integration gaps.
 
-Use an isolated Xvfb display for each run. The browser opens in kiosk mode and the runner stops if it loses X11 focus. The example supports canvas games with arrows, letters, digits, Space, Enter, Shift, and mouse controls within the canvas. Use Ctrl+C to stop and release held inputs.
+| Configuration | Observed outcome |
+| --- | --- |
+| MacBook game and runner, SASH behind SSH to the 5090 | 1.17 decisions/sec |
+| Game, runner, and SASH together on the 5090 using AN1 Direct control | 4.47 decisions/sec over 500 mostly idle CrossRoad turns |
+| MacBook game, AN1 WebRTC directly to the 5090 runner, loopback SASH | Decision rate unmeasured. Signaling passed on the rental, and media validation timed out. |
 
-For a remote host, forward the viewer separately and open [the viewer](http://127.0.0.1:8794/) in your local browser.
-
-```sh
-ssh -NT -L 127.0.0.1:8794:127.0.0.1:18768 user@gpu-host
-```
-
-## Timing and limits
-
-Each JSON turn reports capture, JPEG conversion, SASH request, observation age at action start, interval between action starts, input dispatch time, whether the model thought, and the number of expired input slices. Count completed turns over elapsed time and inspect routine and thinking turns separately. Check the distribution of cycle times and dropped slices with active keyboard and pointer inputs before claiming 5 Hz.
-
-The hosted prototype on an RTX 5090 averaged 4.47 decisions/sec over 500 mostly idle CrossRoad turns using Chromium screencast capture and Playwright input. Separate measurements on that host found a 0.7 ms median raw X11 grab and a 430 ms median six-move Playwright batch. Those measurements motivated this example. The new X11 runner's end-to-end 5 Hz rate still needs verification on a GPU during active play.
-
-The production page uses self-declared Direct control. There is no WebRTC operator text channel in this mode. The scheduler overlaps one inference call with the current action batch, bounds observation age and output tokens, and records cancellation without storing frames or thoughts. AN1 cooperative prefill, shared cache admission, and the full text lifecycle audit are not integrated in this example. SASH owns its internal cache and action grammar.
+The Direct control numbers are a baseline from a separate prototype. For the WebRTC route, measure browser video capture and encode, upstream media, decode and inference, and return input delivery. A 5 Hz claim requires an active session with fresh observations and applied input on the 200 ms cadence, including pointer-heavy turns.

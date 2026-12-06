@@ -228,6 +228,32 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await agent.close()
 
+    async def test_repeat_ticks_keep_frame_identity_and_stop_when_video_is_stale(self):
+        observations = []
+        repeated = threading.Event()
+
+        def policy(frame, controls):
+            observations.append(controls.observation)
+            if len(observations) >= 2:
+                repeated.set()
+
+        agent = AgentSession(policy, decision_interval_ms=10, max_frame_age_ms=400,
+                             repeat_latest_frame=True)
+        agent.session_id, agent.validated = "test", True
+        agent.context = Context(dict(taskToken="task", generation=1, active=True,
+                                     nowMs=100, expiresAtMs=1000, capabilities=[]))
+        received = time.monotonic()
+        agent.latest = (1, object(), received, agent.context.identity)
+        try:
+            self.assertTrue(await asyncio.to_thread(repeated.wait, .4))
+            self.assertEqual([observation[1:] for observation in observations[:2]],
+                             [(1, received), (1, received)])
+            agent.latest = (2, object(), time.monotonic() - 1, agent.context.identity)
+            await asyncio.sleep(.05)
+            self.assertTrue(all(observation[1] == 1 for observation in observations))
+        finally:
+            await agent.close()
+
     async def test_slow_result_crossing_task_change_is_dropped(self):
         entered = threading.Event()
         sent = []
