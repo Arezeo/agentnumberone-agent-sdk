@@ -42,6 +42,8 @@ Set `--origin` to the exact page origin, including the port for local previews. 
 - [GameScaling through llama.cpp](docs/gamescaling-kit.md#gamescaling-through-llamacpp): a GGUF checkpoint on a llama.cpp server, driven by [`llama_policy.py`](GameScaling0.8B-S3/llama_policy.py) on the reference runner. We run 9B-S3 at 4-bit this way; bring your own game with `--prompt-file`.
 - [Fast vision policy — hosted API](packages/agent-sdk-fast-vision/): any OpenAI-compatible vision model; six frames tiled into one captioned image, overlapping calls, action chunks with key taps and pointer clicks, and a per-call trace (exact request, response and keys sent) with a live local page. Includes what we measured on CrossRoad.
 
+- [Lumine2 same-host runner](packages/agent-sdk-lumine/): experimental Linux display capture and native input with an official SASH server and a read-only viewer.
+
 ## Connect a model
 
 Copy [`noop.py`](scripts/remote-control/noop.py), implement `decide(frame, controls)`, and pass `--policy /path/to/your/policy.py`. The frame is a decoded `av.VideoFrame`; inference runs on a worker thread while reception continues. The runner selects the latest frame instead of building an inference backlog.

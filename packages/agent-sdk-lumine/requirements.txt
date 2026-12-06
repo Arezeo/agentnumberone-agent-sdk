@@ -1,0 +1,6 @@
+aiohttp>=3.12,<4
+mss>=10,<11
+Pillow>=12,<14
+playwright>=1.55,<2
+python-xlib>=0.33,<1
+requests>=2.32,<3
