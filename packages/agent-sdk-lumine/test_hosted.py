@@ -10,11 +10,10 @@ import time
 import unittest
 
 from PIL import Image
-from playwright.async_api import async_playwright
 from Xlib import X, display
 
-from hosted import (KIOSK_ARGS, VIEWPORT, LocalInput, LocalSash, Observation,
-                    canvas_region, drive, loopback_sash, production_game)
+from hosted import (LocalInput, LocalSash, Observation, canvas_region, drive,
+                    kiosk_page, loopback_sash, production_game)
 
 
 class TestRoutes(unittest.TestCase):
@@ -100,7 +99,8 @@ class TestNativeInput(unittest.TestCase):
             events = [connection.next_event().type for _ in range(connection.pending_events())]
             pointer = root.query_pointer()
             self.assertEqual((pointer.root_x, pointer.root_y), (109, 109))
-            self.assertEqual(events, [X.KeyPress, X.KeyRelease])
+            self.assertEqual([event for event in events if event != X.MappingNotify],
+                             [X.KeyPress, X.KeyRelease])
         finally:
             if inputs:
                 inputs.close()
@@ -112,40 +112,35 @@ class TestNativeInput(unittest.TestCase):
                      "Run this browser check inside Xvfb on Linux.")
 class TestNativeBrowser(unittest.IsolatedAsyncioTestCase):
     async def test_captures_chromium_canvas_and_delivers_native_input(self):
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(headless=False, args=KIOSK_ARGS)
+        async with kiosk_page() as page:
+            await page.set_content("""<style>body{margin:0}</style><canvas width="320" height="180"></canvas>
+                <script>
+                const canvas = document.querySelector('canvas');
+                canvas.tabIndex = 0; canvas.focus();
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 320, 180);
+                window.received = [];
+                canvas.addEventListener('keydown', event => window.received.push(event.code));
+                </script>""")
+            await page.bring_to_front()
+            await page.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            region = await canvas_region(page, page.locator("canvas"))
+            sash = LocalSash("http://127.0.0.1:18001", "", None, region)
             try:
-                page = await browser.new_page(viewport=VIEWPORT, device_scale_factor=1)
-                await page.set_content("""<style>body{margin:0}</style><canvas width="320" height="180"></canvas>
-                    <script>
-                    const canvas = document.querySelector('canvas');
-                    canvas.tabIndex = 0; canvas.focus();
-                    const ctx = canvas.getContext('2d');
-                    ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 320, 180);
-                    window.received = [];
-                    canvas.addEventListener('keydown', event => window.received.push(event.code));
-                    </script>""")
-                await page.bring_to_front()
-                region = await canvas_region(page, page.locator("canvas"))
-                sash = LocalSash("http://127.0.0.1:18001", "", None, region)
-                try:
-                    shot = sash.observe()
-                    with Image.open(BytesIO(shot.jpeg)) as image:
-                        self.assertEqual(image.size, (1280, 720))
-                        r, g, b = image.getpixel((640, 360))
-                        self.assertGreater(r, 240)
-                        self.assertLess(max(g, b), 20)
-                finally:
-                    sash.close()
-
-                inputs = LocalInput(region)
-                try:
-                    inputs.apply((10, 10, 0), ["up"])
-                    await page.wait_for_function("window.received.includes('ArrowUp')")
-                finally:
-                    inputs.close()
+                shot = sash.observe()
+                with Image.open(BytesIO(shot.jpeg)) as image:
+                    self.assertEqual(image.size, (1280, 720))
+                    r, g, b = image.getpixel((640, 360))
+                    self.assertGreater(r, 240)
+                    self.assertLess(max(g, b), 20)
             finally:
-                await browser.close()
+                sash.close()
+            inputs = LocalInput(region)
+            try:
+                inputs.apply((10, 10, 0), ["up"])
+                await page.wait_for_function("window.received.includes('ArrowUp')")
+            finally:
+                inputs.close()
 
 
 if __name__ == "__main__":

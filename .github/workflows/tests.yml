@@ -24,4 +24,5 @@ jobs:
       - run: python tools/build_release.py --output /tmp/gamescaling-kit.zip
       - run: python -m pip install -r packages/agent-sdk-lumine/requirements.txt
       - run: python -m playwright install --with-deps chromium
+      - run: sudo apt-get install -y xvfb xauth
       - run: xvfb-run -a -s '-screen 0 1280x720x24' python -B -m unittest discover -s packages/agent-sdk-lumine -p 'test_*.py' -v

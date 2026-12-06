@@ -4,12 +4,14 @@ import argparse
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import importlib.util
 from io import BytesIO
 import json
 import signal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -256,13 +258,15 @@ async def start_game(page, game_url):
 
 
 async def canvas_region(page, canvas):
-    geometry = await page.evaluate("""() => [
-        window.screenX, window.screenY, window.outerWidth, window.outerHeight,
-        window.innerWidth, window.innerHeight, window.devicePixelRatio,
-    ]""")
-    width, height = VIEWPORT["width"], VIEWPORT["height"]
-    if geometry != [0, 0, width, height, width, height, 1]:
+    cdp = await page.context.new_cdp_session(page)
+    try:
+        window = (await cdp.send("Browser.getWindowForTarget"))["bounds"]
+    finally:
+        await cdp.detach()
+    x, y, scale = await page.evaluate("() => [screenX, screenY, devicePixelRatio]")
+    if (x, y, scale) != (0, 0, 1) or window["windowState"] != "fullscreen":
         raise RuntimeError("Run kiosk Chromium in a 1280×720 Xvfb session.")
+    width, height = window["width"], window["height"]
     box = await canvas.bounding_box()
     if box is None:
         raise RuntimeError("The game canvas is no longer visible.")
@@ -362,30 +366,39 @@ async def drive(sash, inputs, latest, turns):
         worker.shutdown(wait=False)
 
 
+@asynccontextmanager
+async def kiosk_page():
+    # The startup window honors kiosk flags. A new browser context's window can
+    # open in normal mode with Chrome UI above the page on bare Xvfb.
+    async with async_playwright() as playwright:
+        with TemporaryDirectory(prefix="ano-lumine-chromium-") as profile:
+            context = await playwright.chromium.launch_persistent_context(
+                profile, headless=False, args=KIOSK_ARGS, no_viewport=True)
+            try:
+                yield context.pages[0]
+            finally:
+                await context.close()
+
+
 async def run(args):
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     parser = load_protocol(args.lumine_source)
     prompt = args.prompt_file.read_text(encoding="utf-8").replace("<instruction>", args.instruction)
     prompt = prompt.replace("<thinking_mode>", "Adaptive Thinking").replace("<history_rounds>", "15")
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=False, args=KIOSK_ARGS)
+    async with kiosk_page() as page:
+        region = await start_game(page, args.game_url)
+        latest = {}
+        server = await preview_server(args.preview_port, latest) if args.preview_port else None
         try:
-            page = await browser.new_page(viewport=VIEWPORT, device_scale_factor=1)
-            region = await start_game(page, args.game_url)
-            latest = {}
-            server = await preview_server(args.preview_port, latest) if args.preview_port else None
+            inputs = LocalInput(region)
             try:
-                inputs = LocalInput(region)
-                try:
-                    await drive(LocalSash(args.sash, prompt, parser, region), inputs, latest, args.turns)
-                finally:
-                    inputs.close()
+                await drive(LocalSash(args.sash, prompt, parser, region), inputs, latest, args.turns)
             finally:
-                if server is not None:
-                    await server.cleanup()
+                inputs.close()
         finally:
-            await browser.close()
+            if server is not None:
+                await server.cleanup()
 
 
 def main():
