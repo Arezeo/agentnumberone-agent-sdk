@@ -4,6 +4,7 @@ The media test uses two actual aiortc peers on loopback. It proves decoded
 moving frames and control exchange, not browser interoperability or WAN latency.
 """
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 import sys
@@ -16,9 +17,10 @@ from types import SimpleNamespace
 from collections import deque
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "remote-control"))
-from sdk import Controls, Context, VERSION, agent_text, instruction_from
+from sdk import Controls, Context, VERSION, agent_text, instruction_from, model_round_trip_ms
 from agent import AgentSession, make_app, origin
 from live_view import LiveView, png
+from timing import RunnerTiming
 import av
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import WSServerHandshakeError
@@ -142,6 +144,43 @@ class SDKTests(unittest.TestCase):
                     dict(message, text="\x00"), dict(message, extra=1)):
             with self.assertRaises(ValueError): instruction_from(bad, "s")
 
+    def test_policy_decision_reports_are_validated(self):
+        controls = Controls([])
+        controls.decision(10.0, 120, encode_ms=12, wait_ms=0)
+        self.assertEqual(controls.decisions, [dict(observed_at=10.0, model_ms=120.0, stages=dict(encode_ms=12.0, wait_ms=0.0))])
+        for args, stages in (((10.0, -1), {}), ((10.0, float("nan")), {}), ((10.0, True), {}), ((10.0, 1), dict(encode_ms="2"))):
+            with self.subTest(args=args, stages=stages), self.assertRaises(ValueError):
+                controls.decision(*args, **stages)
+        for _ in range(3):
+            controls.decision(10.0, 1)
+        with self.assertRaises(ValueError):
+            controls.decision(10.0, 1)
+
+    def test_runner_timing_separates_model_stages_and_unexplained_time(self):
+        timing = RunnerTiming(target_hz=5)
+        for index in range(11):
+            timing.frame(index * .2)
+        timing.decision(.15, .05, 50, implicit=True)
+        for index in range(6):
+            timing.decision(1 + index * .3, .9 + index * .3, 200, dict(encode_ms=20, wait_ms=10))
+        timing.decision(3, 2.9, 50, implicit=True)
+        summary = timing.summary(3)
+        self.assertEqual((summary["decision_source"], summary["decisions"], summary["decisions_hz"]), ("policy", 6, 3.3))
+        self.assertEqual((summary["cycle_ms_p50"], summary["model_ms_p50"], summary["unexplained_ms_p50"]), (300.0, 200.0, 70.0))
+        self.assertEqual((summary["stages_ms_p50"], summary["observation_age_ms_p50"]), (dict(encode_ms=20.0, wait_ms=10.0), 100.0))
+        self.assertEqual([code for code, _ in timing.warnings(summary, 10)], ["video_starved", "time_outside_model", "below_target"])
+        self.assertEqual(timing.warnings(summary, 1)[0][0], "time_outside_model", "no video warning while the stream starts")
+        silent = RunnerTiming().summary(3)
+        self.assertEqual((silent["decision_source"], silent["decisions_hz"]), ("not reported", None))
+
+    def test_far_model_endpoint_is_reported(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertLess(model_round_trip_ms(lambda: None), 10)
+            self.assertEqual(printed.getvalue(), "")
+            self.assertGreaterEqual(model_round_trip_ms(lambda: time.sleep(.012), samples=3), 10)
+        self.assertEqual(json.loads(printed.getvalue())["state"], "model_endpoint_far")
+
     def test_secure_origins(self):
         self.assertEqual(origin("http://localhost:3016/"), "http://localhost:3016")
         self.assertEqual(origin("https://agentnumber.one"), "https://agentnumber.one")
@@ -251,6 +290,28 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             agent.latest = (2, object(), time.monotonic() - 1, agent.context.identity)
             await asyncio.sleep(.05)
             self.assertTrue(all(observation[1] == 1 for observation in observations))
+        finally:
+            await agent.close()
+
+    async def test_reported_decisions_replace_policy_call_counts(self):
+        reported = threading.Event()
+
+        def policy(frame, controls):
+            if controls.observation[1] == 1 and not reported.is_set():
+                controls.decision(controls.observation[2], 40, encode_ms=5)
+                reported.set()
+
+        agent = AgentSession(policy, decision_interval_ms=10, repeat_latest_frame=True)
+        agent.session_id, agent.validated = "test", True
+        agent.context = Context(dict(taskToken="task", generation=1, active=True,
+                                     nowMs=100, expiresAtMs=1000, capabilities=[]))
+        agent.latest = (1, object(), time.monotonic(), agent.context.identity)
+        try:
+            self.assertTrue(await asyncio.to_thread(reported.wait, .4))
+            await asyncio.sleep(.05)
+            summary = agent.timing_summary()
+            self.assertEqual((summary["decision_source"], summary["decisions"], summary["model_ms_p50"]), ("policy", 1, 40.0))
+            self.assertEqual(summary["stages_ms_p50"], dict(encode_ms=5.0))
         finally:
             await agent.close()
 
@@ -504,7 +565,11 @@ class LiveViewTests(unittest.IsolatedAsyncioTestCase):
             closed=False, pc=SimpleNamespace(connectionState="connected"), validated=True,
             context=SimpleNamespace(active=lambda: True), frame_times=deque([now-.1, now]),
             decision_times=deque([now-1, now]), last_policy_ms=123, sequence=4, stale_decisions=2,
-            input_selected_at=now-.2, session_id="test-session")
+            input_selected_at=now-.2, session_id="test-session", timing=RunnerTiming(), active_since=now-6)
+        session.timing_summary = session.timing.summary
+        for index in range(6):
+            session.timing.frame(now - 1 + index * .2)
+            session.timing.decision(now - 1 + index * .2, now - 1.1 + index * .2, 100, dict(encode_ms=10))
         observer.attach(session)
         app = web.Application()
         observer.install(app)
@@ -518,6 +583,8 @@ class LiveViewTests(unittest.IsolatedAsyncioTestCase):
             state = await (await client.get("/live/state")).json()
             self.assertEqual((state["received_frame"], state["last_model_frame"], state["input_kind"]), (9, 7, "policy"))
             self.assertEqual((state["last_policy_ms"], state["commands_queued"]), (123, 4))
+            self.assertEqual((state["timing"]["decisions_hz"], state["timing"]["unexplained_ms_p50"]), (5.0, 90.0))
+            self.assertEqual(len(state["latency_warnings"]), 2, "video starved and time outside the model")
             session.model_input = (7, processed, now-.2, None)
             response = await client.get("/live/input.png")
             self.assertEqual(response.headers["X-Frame-Id"], "7")

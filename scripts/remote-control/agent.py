@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from sdk import Controls, Context, VERSION, MAX_BUFFER, MAX_TEXT_MESSAGE_BYTES, TEXT_CHANNEL, TEXT_FEATURE, agent_text, instruction_from
 from live_view import LiveView
+from timing import RunnerTiming
 from av import VideoFrame
 
 
@@ -59,13 +60,15 @@ def load_policy(path):
 
 
 class AgentSession:
-    def __init__(self, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, repeat_latest_frame=False):
+    def __init__(self, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, repeat_latest_frame=False, target_hz=0):
         self.pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers or []))
         self.policy = policy
         self.inference_timeout_ms = inference_timeout_ms
         self.decision_interval_ms = decision_interval_ms
         self.max_frame_age_ms = max_frame_age_ms
         self.repeat_latest_frame = repeat_latest_frame
+        self.timing = RunnerTiming(target_hz)
+        self.active_since = None
         self.policy_epoch = 0
         self.session_id = None
         self.hello = None
@@ -100,6 +103,7 @@ class AgentSession:
         self.pc.on("connectionstatechange", self.on_connection)
         self.spawn(self.inference())
         self.spawn(self.text_pump())
+        self.spawn(self.timing_pump())
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -124,6 +128,7 @@ class AgentSession:
                 self.frames += 1
                 self.latest = (self.frames, frame, time.monotonic(), self.context.identity if self.context else None)
                 self.frame_times.append(self.latest[2])
+                self.timing.frame(self.latest[2])
                 self.last_video_time = float(frame.time or 0)
                 if self.first_frame_at is None:
                     self.first_frame_at = time.monotonic()
@@ -258,6 +263,29 @@ class AgentSession:
         except asyncio.CancelledError:
             raise
 
+    def timing_summary(self, now=None):
+        return self.timing.summary(time.monotonic() if now is None else now)
+
+    async def timing_pump(self, every_s=5):
+        """Log fresh decisions per second and their causes while gameplay is active."""
+        try:
+            while not self.closed:
+                await asyncio.sleep(every_s)
+                now = time.monotonic()
+                active = bool(self.validated and self.context and self.context.active(now))
+                if not active:
+                    self.active_since = None
+                    continue
+                self.active_since = self.active_since or now - every_s
+                summary = self.timing_summary(now)
+                print(json.dumps(dict(state="runner_timing", **summary)), flush=True)
+                for code, message in self.timing.warnings(summary, now - self.active_since):
+                    if now - self.timing.warned.get(code, -1e9) >= 30:
+                        self.timing.warned[code] = now
+                        print(json.dumps(dict(state="latency_warning", code=code, message=message)), flush=True)
+        except asyncio.CancelledError:
+            raise
+
     def maybe_ready(self):
         if (not self.ready_sent and self.context and self.frames >= 2 and self.last_video_time > 0
                 and all(self.channels.get(k) and self.channels[k].readyState == "open" for k in ("motion", "actions"))):
@@ -319,6 +347,12 @@ class AgentSession:
                     envelope = current.envelope(self.session_id, sequence, action)
                     if self.send(channel, {k: v for k, v in envelope.items() if k not in ("v", "sessionId")}):
                         self.sequence = sequence
+                dispatched = time.monotonic()
+                for item in controls.decisions:
+                    self.timing.decision(dispatched, item["observed_at"], item["model_ms"], item["stages"])
+                if not self.repeat_latest_frame:
+                    # Without policy reports, each call on a new frame is the best available estimate.
+                    self.timing.decision(dispatched, latest[2], self.last_policy_ms, implicit=True)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -367,7 +401,7 @@ class AgentSession:
                               firstDecodedFrameMs=None if self.first_frame_at is None else round((self.first_frame_at - self.started_at) * 1000, 1))), flush=True)
 
 
-def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, live_view=False, repeat_latest_frame=False):
+def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, live_view=False, repeat_latest_frame=False, target_hz=0):
     app = web.Application(client_max_size=65536)
     sessions = set()
     runner_key = load_runner_key(os.environ.get("ANO_RUNNER_KEY_FILE"))
@@ -391,7 +425,7 @@ def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_
         try:
             await socket.prepare(request)
             session = AgentSession(policy, ice_servers, inference_timeout_ms, decision_interval_ms,
-                                   max_frame_age_ms, repeat_latest_frame)
+                                   max_frame_age_ms, repeat_latest_frame, target_hz)
             session.runner_key = runner_key
             if observer:
                 observer.attach(session)
@@ -431,6 +465,8 @@ def main():
                         help="Drop model results older than this decoded-reception age, also requiring the same active task (default: 5000).")
     parser.add_argument("--repeat-latest-frame", action="store_true",
                         help="Let a timed policy tick on the latest eligible decoded frame between arrivals.")
+    parser.add_argument("--target-hz", type=float, default=0,
+                        help="Warn when fresh model decisions per second fall below this rate, with the measured cause (default: off).")
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--ice-servers", default="[]", help="JSON RTCIceServer list; prefer an environment-configured file for secrets.")
@@ -441,6 +477,8 @@ def main():
         parser.error("--inference-timeout-ms must be between 1 and 120000.")
     if not 1 <= args.max_frame_age_ms <= 30000:
         parser.error("--max-frame-age-ms must be between 1 and 30000.")
+    if not 0 <= args.target_hz <= 60:
+        parser.error("--target-hz must be between 0 and 60.")
     if bool(args.cert) != bool(args.key) or (args.host not in ("127.0.0.1", "::1", "localhost") and not args.cert):
         parser.error("Use both --cert and --key; non-loopback listeners require TLS.")
     tls = None
@@ -452,7 +490,8 @@ def main():
         parser.error("ARENA_CONTROL_TOKEN must contain at least 24 characters.")
     ice = [RTCIceServer(**value) for value in json.loads(args.ice_servers)]
     app = make_app(args.origin, token, load_policy(args.policy), ice, args.inference_timeout_ms,
-                   args.decision_interval_ms, args.max_frame_age_ms, args.live_view, args.repeat_latest_frame)
+                   args.decision_interval_ms, args.max_frame_age_ms, args.live_view, args.repeat_latest_frame,
+                   args.target_hz)
     hostname = "[::1]" if args.host == "::1" else args.host
     print("Pair endpoint: %s://%s:%s/control?token=%s" % ("wss" if tls else "ws", hostname, args.port, token), flush=True)
     if args.live_view:

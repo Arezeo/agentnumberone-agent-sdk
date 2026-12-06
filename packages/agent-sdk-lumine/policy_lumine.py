@@ -15,10 +15,17 @@ from urllib.parse import urlsplit
 from av.video.reformatter import VideoReformatter
 import requests
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "remote-control"))
+from sdk import model_round_trip_ms  # noqa: E402
+
 
 SLICE_SECONDS = 1 / 30
 TURN_SECONDS = 6 * SLICE_SECONDS
 MAX_FRAME_AGE = 0.55
+FRAME_SECONDS = 1 / 30
+# Before the first measured encode, assume this much time to encode one frame.
+DEFAULT_ENCODE_MS = 20
 KEYS = {
     **{letter.lower(): "Key" + letter for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
     **{digit: "Digit" + digit for digit in "0123456789"},
@@ -67,7 +74,9 @@ class LocalSash:
         self.parse_output = parse_output
         self.http = requests.Session()
         self.http.trust_env = False
+        # One converter per thread: the SASH worker and the encoder never share one.
         self.converter = VideoReformatter()
+        self.encode_converter = VideoReformatter()
 
     def check(self):
         response = self.http.get(self.url + "/health", timeout=3)
@@ -75,17 +84,32 @@ class LocalSash:
         status = response.json()
         if status.get("engine") != "sash" or status.get("status") != "ok":
             raise RuntimeError("The configured endpoint is not a healthy SASH server.")
+        # A tunnel to a remote SASH also looks like 127.0.0.1; its round trip does not.
+        round_trip = model_round_trip_ms(lambda: self.http.get(self.url + "/health", timeout=3).raise_for_status())
         log("lumine_server", engine=status["engine"], arch=status.get("arch_name"),
-            kv_backend=status.get("kv_backend"))
+            kv_backend=status.get("kv_backend"), round_trip_ms=round(round_trip, 1))
 
-    def decide(self, frame, instruction, reset):
-        if reset:
-            self.http.post(self.url + "/reset", timeout=3).raise_for_status()
+    def encode(self, frame, converter):
         started = time.monotonic()
-        frame = self.converter.reformat(frame, width=1280, height=720, format="rgb24", threads=1)
+        frame = converter.reformat(frame, width=1280, height=720, format="rgb24", threads=1)
         output = BytesIO()
         frame.to_image().save(output, format="JPEG", quality=90)
         data_url = "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+        return data_url, (time.monotonic() - started) * 1000
+
+    def prepare(self, frame):
+        """Encoder thread: encode the next frame while SASH is busy."""
+        return self.encode(frame, self.encode_converter)
+
+    def decide(self, frame, instruction, reset):
+        """SASH worker: encode, then infer. Used when no encoded frame is ready."""
+        data_url, jpeg_ms = self.encode(frame, self.converter)
+        thought, slices, inference_ms = self.infer(data_url, instruction, reset)
+        return thought, slices, jpeg_ms, inference_ms
+
+    def infer(self, data_url, instruction, reset):
+        if reset:
+            self.http.post(self.url + "/reset", timeout=3).raise_for_status()
         prepared = time.monotonic()
         response = self.http.post(self.url + "/v1/chat/completions", timeout=(1, 8), json={
             "messages": [{"role": "system", "content": self.prompt.replace(
@@ -96,7 +120,7 @@ class LocalSash:
         })
         response.raise_for_status()
         thought, slices = self.parse_output(response.json()["choices"][0]["message"]["content"])
-        return thought, slices, (prepared - started) * 1000, (time.monotonic() - prepared) * 1000
+        return thought, slices, (time.monotonic() - prepared) * 1000
 
 
 @dataclass
@@ -106,11 +130,30 @@ class Batch:
     index: int = 0
 
 
+def average(previous, value):
+    return value if previous is None else .8 * previous + .2 * value
+
+
 class LuminePolicy:
-    def __init__(self, model, worker=None, clock=time.monotonic):
+    """Keeps SASH busy: one request in flight, the next frame encoded before it is needed.
+
+    The next request starts when the ready result becomes the batch of actions.
+    Shortly before that boundary (the expected end of the running request, or
+    the end of the current batch) an encoder thread encodes the newest frame, so
+    the request can start with no encode on its path. When the encoded frame is
+    missing or older than a fresh encode would make up for, the worker encodes
+    the newest frame itself.
+    """
+
+    def __init__(self, model, worker=None, clock=time.monotonic, encoder=None):
         self.model = model
         self.worker = worker or ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-sash")
+        self.encoder = encoder or ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-encode")
         self.clock = clock
+        self.encoding = None
+        self.encoded = None
+        self.inference_ms = None
+        self.encode_ms = None
         self.context = None
         self.reset = True
         self.last_frame = 0
@@ -134,15 +177,17 @@ class LuminePolicy:
             self.last_frame = 0
             self.last_start = None
             self.batch = self.ready = None
+            self.encoding = self.encoded = None
             self.x = self.y = 0.5
 
         self.collect(now)
+        self.collect_encoding()
         if self.batch is not None and now >= self.batch.start + TURN_SECONDS:
             self.batch = None
             if self.ready is None:
                 self.release(controls)
         if self.batch is None and self.ready is not None:
-            observed, thought, slices = self.ready
+            observed, thought, slices, timing = self.ready
             self.ready = None
             if now - observed > MAX_FRAME_AGE:
                 self.reset = True
@@ -150,6 +195,8 @@ class LuminePolicy:
                 log("lumine_output_discarded", reason="expired_before_dispatch")
             else:
                 self.batch = Batch(slices, now)
+                controls.decision(observed, timing["inference_ms"], encode_ms=timing["encode_ms"],
+                                  wait_ms=(now - timing["ready_at"]) * 1000)
                 if thought:
                     controls.say(thought, final=True)
                 log("lumine_batch", observation_age_ms=round((now - observed) * 1000, 1),
@@ -160,30 +207,86 @@ class LuminePolicy:
 
         # Start the next inference at the action boundary. Only new decoded
         # frames may reach SASH, even when the SDK repeats a frame to tick input.
-        if (self.job is None and self.ready is None and frame_id > self.last_frame
-                and now - received_at < MAX_FRAME_AGE):
-            self.last_frame = frame_id
-            self.job = (context, received_at, self.worker.submit(self.model.decide, frame,
-                                                               controls.instruction, self.reset))
+        fresh = frame_id > self.last_frame and now - received_at < MAX_FRAME_AGE
+        if self.job is None and self.ready is None and fresh:
+            encoded = self.encoded
+            self.encoded = None
+            if (encoded is not None and encoded["frame_id"] > self.last_frame
+                    and now - encoded["received_at"] < MAX_FRAME_AGE
+                    and received_at - encoded["received_at"] <= self.stale_after()):
+                self.last_frame = encoded["frame_id"]
+                self.job = dict(context=context, received_at=encoded["received_at"], started=now,
+                                pre_encoded=True, result=self.worker.submit(
+                                    self.model.infer, encoded["data_url"], controls.instruction, self.reset))
+            else:
+                self.last_frame = frame_id
+                self.job = dict(context=context, received_at=received_at, started=now, pre_encoded=False,
+                                result=self.worker.submit(self.model.decide, frame, controls.instruction,
+                                                          self.reset))
             self.reset = False
+            fresh = False
+        if fresh and self.encoding is None and self.near_boundary(now) and (
+                self.encoded is None or (frame_id > self.encoded["frame_id"]
+                                         and received_at - self.encoded["received_at"] > self.stale_after())):
+            self.encoding = dict(context=context, frame_id=frame_id, received_at=received_at,
+                                 result=self.encoder.submit(self.model.prepare, frame))
+
+    def stale_after(self):
+        """An encoded frame this much older than the newest still wins: it skips the encode."""
+        return (self.encode_ms or DEFAULT_ENCODE_MS) / 1000 + FRAME_SECONDS
+
+    def near_boundary(self, now):
+        """True within one encode of the moment the next request is expected to start."""
+        boundary = None
+        if self.job is not None:
+            if self.inference_ms is None:
+                return False
+            boundary = self.job["started"] + self.inference_ms / 1000
+        elif self.ready is None:
+            return False
+        if self.batch is not None:
+            boundary = max(boundary or 0, self.batch.start + TURN_SECONDS)
+        return boundary is not None and now >= boundary - self.stale_after()
+
+    def collect_encoding(self):
+        if self.encoding is None or not self.encoding["result"].done():
+            return
+        encoding = self.encoding
+        self.encoding = None
+        try:
+            data_url, encode_ms = encoding["result"].result()
+        except (ValueError, OSError, TypeError) as error:
+            log("lumine_encode_failed", error=type(error).__name__)
+            return
+        self.encode_ms = average(self.encode_ms, encode_ms)
+        if encoding["context"] == self.context:
+            self.encoded = dict(encoding, data_url=data_url)
 
     def collect(self, now):
-        if self.job is None or not self.job[2].done():
+        if self.job is None or not self.job["result"].done():
             return
-        context, received_at, result = self.job
+        job = self.job
         self.job = None
-        if context != self.context or now - received_at > MAX_FRAME_AGE:
+        if job["context"] != self.context or now - job["received_at"] > MAX_FRAME_AGE:
             self.reset = True
             log("lumine_output_discarded", reason="retired_or_expired")
             return
         try:
-            thought, slices, jpeg_ms, inference_ms = result.result()
+            if job["pre_encoded"]:
+                thought, slices, inference_ms = job["result"].result()
+                encode_ms = 0
+            else:
+                thought, slices, encode_ms, inference_ms = job["result"].result()
+                self.encode_ms = average(self.encode_ms, encode_ms)
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as error:
             self.reset = True
             log("lumine_request_failed", error=type(error).__name__)
             return
-        self.ready = (received_at, thought, slices)
-        log("lumine_decision", jpeg_ms=round(jpeg_ms, 1), inference_ms=round(inference_ms, 1))
+        self.inference_ms = average(self.inference_ms, inference_ms)
+        self.ready = (job["received_at"], thought, slices,
+                      dict(inference_ms=inference_ms, encode_ms=encode_ms, ready_at=now))
+        log("lumine_decision", encode_ms=round(encode_ms, 1), inference_ms=round(inference_ms, 1),
+            pre_encoded=job["pre_encoded"])
 
     def dispatch(self, controls, now):
         batch = self.batch

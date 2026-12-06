@@ -88,15 +88,28 @@ With `--live-view`, open **[http://127.0.0.1:8765/live](http://127.0.0.1:8765/li
 | Policy input | Frame selected for `decide()` |
 | Model input | Processed image reported by `controls.show_model_input(av_frame)` immediately before inference |
 | Video received | Decoded FPS over the recent ten seconds |
-| Policy updates | Completed policy calls per second over the recent ten seconds |
-| Last policy duration | Preprocessing, inference and control generation inside the policy call |
+| Fresh decisions | Model decisions per second over the recent ten seconds, from `controls.decision()` reports. Without reports, completed policy calls; a policy that repeats frames and never reports shows "—" |
+| Model time | Median model time per decision as the policy reports it |
+| Outside the model | Median decision cycle minus model time and the reported stages: time nothing explains, such as a network hop, a slow video stream or a busy runner loop |
+| Frame to action | Median time from a frame's decoding to the start of the actions decided from it |
 | Commands sent | Commands handed to the data channel; not proof the game applied them |
+
+A red line under the metrics names any problem that caps the rate, with its measured cause. The same numbers are logged; see [Latency rules](#latency-rules).
 
 The viewer refreshes up to 5 Hz. Incoming video FPS, viewer refresh and model decision frequency are different. The default receiver continues decoding while paused, but calls the policy only during active, validated gameplay. A raw policy frame is not proof of a custom model’s final input; report the actual processed image to inspect it.
 
 The observer is read-only, localhost-only and opt-in. It keeps the latest images and bounded timing samples in memory. It does not expose the pairing token, save recordings, feed its panels back to the model, or measure complete capture-to-action latency. Keep the game and live view in separate tabs. Custom harnesses can implement the same [receiver live-view contract](docs/control-protocol.md#receiver-live-view).
 
 The production workspace excludes floating Inputs and chat from its isolated game capture. The game’s own menus and blue agent cursor remain visible to the agent; human-facing overlays remain available to the operator.
+
+## Latency rules
+
+A fresh decision costs the model's time plus everything on its path: getting the frame, encoding it, any network hop to the model, and waiting for the next action boundary. These rules keep that extra time near zero.
+
+- **Run the runner on the GPU host, and keep the model server on loopback.** Every model call pays the round trip to the model before the GPU starts. An SSH tunnel or a remote model server from a laptop runner costs decision rate on every call: the Lumine runner on a MacBook with SASH behind SSH to a 5090 made 1.17 decisions/s; on the 5090 itself the same model made 4.47. The game can stay on any machine: WebRTC carries the video to the GPU host. Policies can call `sdk.model_round_trip_ms(probe)` at startup; it logs `model_endpoint_far` when a tiny request takes more than 10 ms, which also catches a tunnel that looks like `127.0.0.1`.
+- **Keep the model busy.** Start the next request as soon as the last one is ready to play, on the newest decoded frame. Prepare that frame (resize, encode) on another thread while the model runs. The [Lumine policy](packages/agent-sdk-lumine/policy_lumine.py) does both.
+- **Report each fresh decision.** Call `controls.decision(observed_at, model_ms, encode_ms=..., wait_ms=...)` when a decision's actions begin. `observed_at` is the third item of `controls.observation`; name any other stage you measure (at most 8). The runner then reports fresh decisions per second and the time no stage explains. Without reports it can only count policy calls, which is wrong for a policy that ticks between frames.
+- **Watch the numbers.** While gameplay is active the runner logs a `runner_timing` line every 5 s with `received_fps`, `decisions_hz`, `cycle_ms_p50`/`p90`, `model_ms_p50`, `stages_ms_p50`, `unexplained_ms_p50` and `observation_age_ms_p50`. It logs `latency_warning` when video arrives under 10 fps, when more than 50 ms per decision is unexplained, or, with `--target-hz 5`, when fresh decisions fall below 90% of the target.
 
 ## Timing and execution
 

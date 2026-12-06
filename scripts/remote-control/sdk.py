@@ -1,4 +1,5 @@
 """Small PyAutoGUI-style action builder. Coordinates are normalized, never OS pixels."""
+import json
 import math
 import re
 import time
@@ -45,6 +46,30 @@ def instruction_from(message, session):
     return dict(id=message["id"], text=text)
 
 
+# A model server on the runner's machine answers a tiny request in a few ms.
+MAX_LOCAL_MODEL_MS = 10
+
+
+def model_round_trip_ms(probe, samples=5, limit_ms=MAX_LOCAL_MODEL_MS):
+    """Time a tiny request to the model server, such as GET /health, and warn when it is far away.
+
+    Every model call pays this round trip before the GPU starts, so a remote
+    server or a tunnel costs decision rate directly. Run the runner on the GPU
+    host and keep the model server on loopback.
+    """
+    times = []
+    for _ in range(samples):
+        started = time.monotonic()
+        probe()
+        times.append((time.monotonic() - started) * 1000)
+    value = sorted(times)[len(times) // 2]
+    if value > limit_ms:
+        print(json.dumps(dict(state="model_endpoint_far", round_trip_ms=round(value, 1), limit_ms=limit_ms,
+                              message="Each model call waits %.0f ms before inference starts. Run the runner on the "
+                                      "GPU host and keep the model server on loopback." % value)), flush=True)
+    return value
+
+
 def unit(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
         raise ValueError("Coordinates must be finite numbers in [0,1].")
@@ -63,7 +88,27 @@ class Controls:
         self.observation = observation
         self.actions = []
         self.texts = []
+        self.decisions = []
         self._on_model_input = on_model_input
+
+    def decision(self, observed_at, model_ms, **stages_ms):
+        """Report one fresh model decision whose actions start with this call.
+
+        observed_at is the frame's decoded-reception time (time.monotonic(), the
+        third item of controls.observation). model_ms is the model's own time.
+        stages_ms names other time on the decision's path, for example
+        encode_ms, or wait_ms for intentional waiting to an action boundary.
+        The runner reports fresh decisions per second and any time that none of
+        these explain. Without reports it can only count policy calls.
+        """
+        values = dict(stages_ms, model_ms=model_ms, observed_at=observed_at)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0
+               for value in values.values()):
+            raise ValueError("Decision timings must be finite, non-negative numbers.")
+        if len(stages_ms) > 8 or len(self.decisions) >= 4:
+            raise ValueError("Report at most 8 stages and 4 decisions per policy call.")
+        self.decisions.append(dict(observed_at=float(observed_at), model_ms=float(model_ms),
+                                   stages={name: float(value) for name, value in stages_ms.items()}))
 
     def show_model_input(self, frame):
         """Optional live-view image after preprocessing, as an av.VideoFrame.
