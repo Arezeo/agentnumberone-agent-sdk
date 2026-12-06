@@ -59,12 +59,14 @@ def load_policy(path):
 
 
 class AgentSession:
-    def __init__(self, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000):
+    def __init__(self, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, repeat_latest_frame=False):
         self.pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers or []))
         self.policy = policy
         self.inference_timeout_ms = inference_timeout_ms
         self.decision_interval_ms = decision_interval_ms
         self.max_frame_age_ms = max_frame_age_ms
+        self.repeat_latest_frame = repeat_latest_frame
+        self.policy_epoch = 0
         self.session_id = None
         self.hello = None
         self.context = None
@@ -165,7 +167,11 @@ class AgentSession:
                     return
                 if not isinstance(message.get("taskToken"), str) or not isinstance(message.get("capabilities"), list):
                     return
-                self.context = Context(message)
+                context = Context(message)
+                if (self.context is None or self.context.identity != context.identity
+                        or self.context.message.get("active") != context.message.get("active")):
+                    self.policy_epoch += 1
+                self.context = context
                 features = message.get("features")
                 if isinstance(features, list) and TEXT_FEATURE in features:
                     self.open_text()
@@ -264,9 +270,13 @@ class AgentSession:
             while not self.closed:
                 await asyncio.sleep(0.01)
                 context, latest = self.context, self.latest
-                if not self.validated or not context or not context.active() or not latest or latest[0] == last or latest[3] != context.identity:
+                now = time.monotonic()
+                if not self.validated or not context or not context.active(now) or not latest or latest[3] != context.identity:
                     continue
-                if time.monotonic() < next_decision_at:
+                if (latest[0] == last and not self.repeat_latest_frame
+                        or (now - latest[2]) * 1000 > self.max_frame_age_ms):
+                    continue
+                if now < next_decision_at:
                     continue
                 last = latest[0]
                 next_decision_at = time.monotonic() + self.decision_interval_ms / 1000
@@ -277,7 +287,12 @@ class AgentSession:
                         raise ValueError("show_model_input requires an av.VideoFrame.")
                     if not self.closed and self.policy_input is observation:
                         self.model_input = (observation[0], frame, observation[2], observation[3])
-                controls = Controls(context.message["capabilities"], self.instruction_text, show_model_input)
+                epoch = self.policy_epoch
+                instruction = self.instruction
+                controls = Controls(context.message["capabilities"], self.instruction_text, show_model_input,
+                                    observation=((self.session_id, epoch, context.identity,
+                                                  instruction["id"] if instruction else None),
+                                                 latest[0], latest[2]))
                 # Do not accumulate model jobs: a timeout closes this session and
                 # the outstanding thread finishes in isolation without send access.
                 try:
@@ -288,11 +303,13 @@ class AgentSession:
                     return
                 self.last_policy_ms = (time.monotonic() - self.input_selected_at) * 1000
                 self.decision_times.append(time.monotonic())
-                for text, final in controls.texts:
-                    self.say(text, final)
-                if not self.context or self.context.identity != context.identity or not self.context.active() or (time.monotonic() - latest[2]) * 1000 > self.max_frame_age_ms:
+                if (not self.context or self.context.identity != context.identity or not self.context.active()
+                        or self.policy_epoch != epoch or self.instruction is not instruction
+                        or (time.monotonic() - latest[2]) * 1000 > self.max_frame_age_ms):
                     self.stale_decisions += 1
                     continue
+                for text, final in controls.texts:
+                    self.say(text, final)
                 for action in controls.actions:
                     current = self.context
                     if current.identity != context.identity or not current.active():
@@ -350,7 +367,7 @@ class AgentSession:
                               firstDecodedFrameMs=None if self.first_frame_at is None else round((self.first_frame_at - self.started_at) * 1000, 1))), flush=True)
 
 
-def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, live_view=False):
+def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_ms=30000, decision_interval_ms=100, max_frame_age_ms=5000, live_view=False, repeat_latest_frame=False):
     app = web.Application(client_max_size=65536)
     sessions = set()
     runner_key = load_runner_key(os.environ.get("ANO_RUNNER_KEY_FILE"))
@@ -373,7 +390,8 @@ def make_app(allowed_origin, token, policy, ice_servers=None, inference_timeout_
         socket = web.WebSocketResponse(max_msg_size=65536, compress=False, heartbeat=15)
         try:
             await socket.prepare(request)
-            session = AgentSession(policy, ice_servers, inference_timeout_ms, decision_interval_ms, max_frame_age_ms)
+            session = AgentSession(policy, ice_servers, inference_timeout_ms, decision_interval_ms,
+                                   max_frame_age_ms, repeat_latest_frame)
             session.runner_key = runner_key
             if observer:
                 observer.attach(session)
@@ -411,6 +429,8 @@ def main():
                         help="Hard deadline for one model call; a timeout closes the peer (default: 30000).")
     parser.add_argument("--max-frame-age-ms", type=int, default=5000,
                         help="Drop model results older than this decoded-reception age, also requiring the same active task (default: 5000).")
+    parser.add_argument("--repeat-latest-frame", action="store_true",
+                        help="Let a timed policy tick on the latest eligible decoded frame between arrivals.")
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--ice-servers", default="[]", help="JSON RTCIceServer list; prefer an environment-configured file for secrets.")
@@ -432,7 +452,7 @@ def main():
         parser.error("ARENA_CONTROL_TOKEN must contain at least 24 characters.")
     ice = [RTCIceServer(**value) for value in json.loads(args.ice_servers)]
     app = make_app(args.origin, token, load_policy(args.policy), ice, args.inference_timeout_ms,
-                   args.decision_interval_ms, args.max_frame_age_ms, args.live_view)
+                   args.decision_interval_ms, args.max_frame_age_ms, args.live_view, args.repeat_latest_frame)
     hostname = "[::1]" if args.host == "::1" else args.host
     print("Pair endpoint: %s://%s:%s/control?token=%s" % ("wss" if tls else "ws", hostname, args.port, token), flush=True)
     if args.live_view:

@@ -1,0 +1,3 @@
+# Additional dependencies for scripts/remote-control/agent.py --policy
+Pillow>=12,<14
+requests>=2.32,<3

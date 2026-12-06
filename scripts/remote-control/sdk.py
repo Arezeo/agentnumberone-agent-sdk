@@ -57,9 +57,10 @@ class Controls:
     `instruction` is the operator's latest instruction ("" when none or the page
     has no text feature). `say` streams the agent's own text to the page.
     """
-    def __init__(self, capabilities, instruction="", on_model_input=None):
+    def __init__(self, capabilities, instruction="", on_model_input=None, *, observation=None):
         self.capabilities = frozenset(capabilities)
         self.instruction = instruction
+        self.observation = observation
         self.actions = []
         self.texts = []
         self._on_model_input = on_model_input
