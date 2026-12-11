@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from sdk import Controls, Context, VERSION, MAX_BUFFER, MAX_TEXT_MESSAGE_BYTES, TEXT_CHANNEL, TEXT_FEATURE, agent_text, instruction_from
 from live_view import LiveView
+from low_delay import lift_same_machine_limit, release_frames_promptly
 from timing import RunnerTiming
 from av import VideoFrame
 
@@ -98,6 +99,7 @@ class AgentSession:
         self.instruction = None
         self.utterance = 0
         self.text_pending = {}
+        self.prompt_frames = False
         self.pc.on("track", self.on_track)
         self.pc.on("datachannel", self.on_channel)
         self.pc.on("connectionstatechange", self.on_connection)
@@ -114,11 +116,16 @@ class AgentSession:
     async def on_connection(self):
         if self.pc.connectionState in ("closed", "failed", "disconnected"):
             await self.close()
+        elif self.pc.connectionState == "connected" and not self.closed:
+            # The path is known only now: a browser on this machine needs no bitrate limit.
+            print(json.dumps(dict(state="video", promptFrames=self.prompt_frames, sameMachine=lift_same_machine_limit(self.pc))), flush=True)
 
     def on_track(self, track):
         if track.kind != "video":
             self.spawn(self.close())
         else:
+            # Decode each frame when its last packet arrives, not when the next frame starts.
+            self.prompt_frames = release_frames_promptly(self.pc) > 0
             self.spawn(self.receive_video(track))
 
     async def receive_video(self, track):

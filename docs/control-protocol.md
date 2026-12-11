@@ -494,6 +494,22 @@ timings, or a single-clock round trip. Report median/p95, image quality, resolut
 FPS, codec and network/device setup. Decode continuously, select recent frames,
 and cancel stale actions. Local screenshot pipelines require their own metrics.
 
+### Video delay in the sample endpoint
+
+The sample endpoint decodes each frame as soon as its last packet arrives
+(`low_delay.py`); plain aiortc waits for the first packet of the next frame,
+which adds one frame time to every frame. When the browser runs on the same
+machine as the endpoint there is no network to protect, so the endpoint also
+lets the video start at full bitrate instead of the browser's cautious ramp,
+and reports a limit far above the video ceiling (100 Mbit/s) so that a large
+frame's packets leave the browser close together.
+It decides this from the connected media path, not from the endpoint address,
+so a tunnel or TLS proxy in front of a local endpoint still counts as local,
+and an endpoint on another machine keeps normal congestion control. On connect
+it prints `{"state": "video", "promptFrames": true, "sameMachine": true|false}`.
+A custom receiver built on aiortc should do the same; other WebRTC stacks
+usually release frames this way already.
+
 Operators control this panel at switch.agentnumberone.io using the feature switch
 `webrtc_live_metrics` (mode `string_entity`, key `browser`). Staging and production
 have separate switch settings. Set percentage to 100 to enable globally or 0 to
