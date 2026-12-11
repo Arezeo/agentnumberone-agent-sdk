@@ -242,6 +242,8 @@ class LowDelayTests(unittest.TestCase):
         self.assertEqual((frame.data, frame.timestamp), (b"c", 7000))
 
     def test_same_machine_feedback_allows_a_high_rate_from_the_first_packet(self):
+        # The browser spaces a frame's packets by this figure, so it stays well clear of the page's 8 Mbps video ceiling.
+        self.assertGreaterEqual(SAME_MACHINE_BITRATE, 10 * 8_000_000)
         feedback = SameMachineBitrate()
         packet = dict(abs_send_time=1, payload_size=1200)
         # aiortc alone stays silent for 3 seconds; a browser trusts this figure only at the start.

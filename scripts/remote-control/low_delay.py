@@ -27,8 +27,10 @@ import ipaddress
 
 from aiortc.jitterbuffer import JitterBuffer, JitterFrame
 
-# Above every video ceiling the page uses (8 Mbps), so this feedback never limits a same-machine stream.
-SAME_MACHINE_BITRATE = 20_000_000
+# Far above every video ceiling the page uses (8 Mbps), so this feedback never limits a same-machine stream.
+# The browser also spaces a frame's packets by this figure: it sends about 63 kB at once and the rest of a
+# larger frame after a wait that was about 13 ms at 20 Mbps and about 5 ms at 100 Mbps.
+SAME_MACHINE_BITRATE = 100_000_000
 
 _JITTER = "_RTCRtpReceiver__jitter_buffer"
 _ESTIMATOR = "_RTCRtpReceiver__remote_bitrate_estimator"
