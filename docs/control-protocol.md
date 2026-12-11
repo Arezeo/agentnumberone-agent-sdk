@@ -500,7 +500,9 @@ The sample endpoint decodes each frame as soon as its last packet arrives
 (`low_delay.py`); plain aiortc waits for the first packet of the next frame,
 which adds one frame time to every frame. When the browser runs on the same
 machine as the endpoint there is no network to protect, so the endpoint also
-lets the video start at full bitrate instead of the browser's cautious ramp.
+lets the video start at full bitrate instead of the browser's cautious ramp,
+and reports a limit far above the video ceiling (100 Mbit/s) so that a large
+frame's packets leave the browser close together.
 It decides this from the connected media path, not from the endpoint address,
 so a tunnel or TLS proxy in front of a local endpoint still counts as local,
 and an endpoint on another machine keeps normal congestion control. On connect
