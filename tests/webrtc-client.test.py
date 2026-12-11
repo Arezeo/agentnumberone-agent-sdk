@@ -20,12 +20,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "remote
 from sdk import Controls, Context, VERSION, agent_text, instruction_from, model_round_trip_ms
 from agent import AgentSession, make_app, origin
 from live_view import LiveView, png
+from low_delay import PromptJitterBuffer, SameMachineBitrate, SAME_MACHINE_BITRATE, lift_same_machine_limit, release_frames_promptly, same_machine
 from timing import RunnerTiming
 import av
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import WSServerHandshakeError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from aiortc import RTCPeerConnection, RTCConfiguration, RTCSessionDescription, VideoStreamTrack
+from aiortc.jitterbuffer import JitterBuffer
+from aiortc.rtp import RtpPacket
 import numpy
 import fixture
 import transport_smoke
@@ -186,6 +189,68 @@ class SDKTests(unittest.TestCase):
         self.assertEqual(origin("https://agentnumber.one"), "https://agentnumber.one")
         for bad in ("http://public.example", "https://user@site.example", "https://site.example/path", "null"):
             with self.assertRaises(ValueError): origin(bad)
+
+
+def video_packet(sequence, timestamp, data, marker=0):
+    packet = RtpPacket(payload_type=96, sequence_number=sequence, timestamp=timestamp, marker=marker)
+    packet._data = data
+    return packet
+
+
+class LowDelayTests(unittest.TestCase):
+    def test_frame_is_released_on_its_last_packet(self):
+        prompt, stock = PromptJitterBuffer(capacity=128, is_video=True), JitterBuffer(capacity=128, is_video=True)
+        for buffer in (prompt, stock):
+            self.assertEqual(buffer.add(video_packet(10, 1000, b"a")), (False, None))
+        # aiortc alone keeps the finished frame until the next frame starts.
+        self.assertEqual(stock.add(video_packet(11, 1000, b"b", marker=1)), (False, None))
+        frame = prompt.add(video_packet(11, 1000, b"b", marker=1))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"ab", 1000))
+        # The next frame starts cleanly, and a one-packet frame is released at once.
+        frame = prompt.add(video_packet(12, 4000, b"c", marker=1))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"c", 4000))
+        # A late copy of a packet that already left is ignored.
+        self.assertEqual(prompt.add(video_packet(11, 1000, b"b", marker=1)), (False, None))
+
+    def test_frame_waits_for_a_missing_packet_in_any_arrival_order(self):
+        buffer = PromptJitterBuffer(capacity=128, is_video=True)
+        self.assertEqual(buffer.add(video_packet(65534, 1000, b"a")), (False, None))
+        self.assertEqual(buffer.add(video_packet(0, 1000, b"c", marker=1)), (False, None))
+        frame = buffer.add(video_packet(65535, 1000, b"b"))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"abc", 1000))
+
+    def test_frame_without_a_marker_is_released_the_original_way(self):
+        buffer = PromptJitterBuffer(capacity=128, is_video=True)
+        self.assertEqual(buffer.add(video_packet(1, 1000, b"a")), (False, None))
+        self.assertEqual(buffer.add(video_packet(2, 1000, b"b")), (False, None))
+        frame = buffer.add(video_packet(3, 4000, b"c"))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"ab", 1000))
+        frame = buffer.add(video_packet(4, 4000, b"d", marker=1))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"cd", 4000))
+
+    def test_padding_after_a_frame_is_dropped_not_decoded_as_an_empty_frame(self):
+        buffer = PromptJitterBuffer(capacity=128, is_video=True)
+        self.assertEqual(buffer.add(video_packet(1, 1000, b"a", marker=1))[1].data, b"a")
+        # Two padding packets with the old frame's timestamp, then a one-packet frame.
+        self.assertEqual(buffer.add(video_packet(2, 1000, b"")), (False, None))
+        self.assertEqual(buffer.add(video_packet(3, 1000, b"")), (False, None))
+        frame = buffer.add(video_packet(4, 4000, b"b", marker=1))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"b", 4000))
+        # Padding that ends on a marker of its own is dropped the same way.
+        self.assertEqual(buffer.add(video_packet(5, 4000, b"", marker=1)), (False, None))
+        frame = buffer.add(video_packet(6, 7000, b"c", marker=1))[1]
+        self.assertEqual((frame.data, frame.timestamp), (b"c", 7000))
+
+    def test_same_machine_feedback_allows_a_high_rate_from_the_first_packet(self):
+        feedback = SameMachineBitrate()
+        packet = dict(abs_send_time=1, payload_size=1200)
+        # aiortc alone stays silent for 3 seconds; a browser trusts this figure only at the start.
+        self.assertEqual(feedback.add(arrival_time_ms=5000, ssrc=7, **packet), (SAME_MACHINE_BITRATE, [7]))
+        self.assertIsNone(feedback.add(arrival_time_ms=5400, ssrc=8, **packet))
+        self.assertIsNone(feedback.add(arrival_time_ms=5999, ssrc=7, **packet))
+        self.assertEqual(feedback.add(arrival_time_ms=6000, ssrc=7, **packet), (SAME_MACHINE_BITRATE, [7, 8]))
+        # A clock that steps back must not silence it.
+        self.assertEqual(feedback.add(arrival_time_ms=100, ssrc=7, **packet), (SAME_MACHINE_BITRATE, [7, 8]))
 
 
 class MovingVideo(VideoStreamTrack):
@@ -388,6 +453,24 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_low_delay_settings_leave_an_unconnected_peer_alone(self):
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            self.assertEqual(release_frames_promptly(peer), 0)
+            peer.addTransceiver("audio", direction="recvonly")
+            peer.addTransceiver("video", direction="recvonly")
+            self.assertEqual(release_frames_promptly(peer), 1)
+            self.assertEqual(release_frames_promptly(peer), 1)
+            audio, video = (transceiver.receiver for transceiver in peer.getTransceivers())
+            self.assertNotIsInstance(getattr(audio, "_RTCRtpReceiver__jitter_buffer"), PromptJitterBuffer)
+            self.assertIsInstance(getattr(video, "_RTCRtpReceiver__jitter_buffer"), PromptJitterBuffer)
+            # No path yet: it is not known to be this machine, so aiortc's estimate stays.
+            self.assertFalse(same_machine(peer))
+            self.assertFalse(lift_same_machine_limit(peer))
+            self.assertNotIsInstance(getattr(video, "_RTCRtpReceiver__remote_bitrate_estimator"), SameMachineBitrate)
+        finally:
+            await peer.close()
+
     async def test_real_encoded_video_decodes_before_ready_and_policy_input(self):
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         def slow_policy(frame, controls):
@@ -455,6 +538,13 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             ])
             self.assertTrue(all(v["taskToken"] == "task-a" for v in commands))
             self.assertTrue(agent.validated)
+            # Each frame is decoded on its last packet; both peers are on this machine, so
+            # bitrate feedback no longer holds the video down.
+            self.assertTrue(agent.prompt_frames)
+            receiver = agent.pc.getTransceivers()[0].receiver
+            self.assertIsInstance(getattr(receiver, "_RTCRtpReceiver__jitter_buffer"), PromptJitterBuffer)
+            self.assertTrue(same_machine(agent.pc))
+            self.assertIsInstance(getattr(receiver, "_RTCRtpReceiver__remote_bitrate_estimator"), SameMachineBitrate)
             # A model slower than 500 ms remains connected while the decoder
             # continuously drains moving frames; no old SDK deadline applies.
             self.assertGreaterEqual(agent.frames, 10)
