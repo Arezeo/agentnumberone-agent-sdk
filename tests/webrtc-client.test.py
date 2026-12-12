@@ -13,6 +13,7 @@ import threading
 import unittest
 import uuid
 import io
+from random import Random
 from types import SimpleNamespace
 from collections import deque
 
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "remote
 from sdk import Controls, Context, VERSION, agent_text, instruction_from, model_round_trip_ms
 from agent import AgentSession, make_app, origin
 from live_view import LiveView, png
-from low_delay import PromptJitterBuffer, SameMachineBitrate, SAME_MACHINE_BITRATE, lift_same_machine_limit, release_frames_promptly, same_machine
+from low_delay import PATH_FLOOR_BITRATE, PathBitrate, PromptJitterBuffer, SameMachineBitrate, SAME_MACHINE_BITRATE, lift_same_machine_limit, open_video_bitrate, release_frames_promptly, same_machine
 from timing import RunnerTiming
 import av
 from aiohttp.test_utils import TestClient, TestServer
@@ -255,6 +256,70 @@ class LowDelayTests(unittest.TestCase):
         self.assertEqual(feedback.add(arrival_time_ms=100, ssrc=7, **packet), (SAME_MACHINE_BITRATE, [7, 8]))
 
 
+class PathBitrateTests(unittest.TestCase):
+    """PathBitrate against a simulated link: 60 frames a second from a sender that obeys each figure."""
+
+    def stream(self, seconds, link, jitter=0, ceiling=24_000_000, start_ms=0, feedback=None):
+        """link(ms) is the rate at that time. Returns the estimator and, for each second, (allowed, longest queue ms)."""
+        feedback = feedback or PathBitrate()
+        random = Random(1)
+        rate, free, last, seen, pending, log = 300_000, 0.0, 0.0, 0, [], []
+        for tick in range(int(seconds * 60)):
+            now = tick * 1000 / 60
+            while pending and pending[0][0] <= now:
+                rate = min(ceiling, pending.pop(0)[1])
+            if len(log) <= now // 1000:
+                log.append([rate, 0.0])
+            for index in range(max(1, round(rate / 60 / 9600))):
+                sent = now + index * .1
+                free = max(free, sent) + 9600 * 1000 / link(now)
+                last = max(last, free + 10 + random.random() * jitter)
+                figure = feedback.add(abs_send_time=int((start_ms + sent) * 262.144) & 0xFFFFFF,
+                                      arrival_time_ms=10**12 + round(last), payload_size=1200, ssrc=7)
+                if figure:
+                    self.assertEqual(figure[1], [7])
+                    pending.append((last + 10, figure[0]))
+                log[-1] = [rate, max(log[-1][1], free - sent)]
+        return feedback, log
+
+    def test_first_packet_opens_the_full_rate(self):
+        feedback = PathBitrate()
+        packet = dict(payload_size=1200, ssrc=7)
+        self.assertEqual(feedback.add(abs_send_time=0, arrival_time_ms=5000, **packet), (SAME_MACHINE_BITRATE, [7]))
+        self.assertIsNone(feedback.add(abs_send_time=262, arrival_time_ms=5001, **packet))
+
+    def test_fast_link_is_never_held_back(self):
+        # Late packets are not a full link. The sender's 24-bit clock wraps in the middle of this run.
+        for jitter in (0, 40):
+            feedback, log = self.stream(12, lambda ms: 100_000_000, jitter, start_ms=58_000)
+            self.assertEqual(feedback.allowed, SAME_MACHINE_BITRATE)
+            self.assertTrue(all(rate == 24_000_000 for rate, _ in log[1:]))
+
+    def test_full_link_is_followed_without_a_standing_queue(self):
+        _, log = self.stream(60, lambda ms: 5_000_000)
+        settled = log[15:]
+        self.assertLess(max(queue for _, queue in settled), 300)
+        self.assertGreater(sum(rate for rate, _ in settled) / len(settled), 3_500_000)
+
+    def test_full_rate_returns_after_the_link_recovers(self):
+        feedback, log = self.stream(60, lambda ms: 4_000_000 if 20_000 < ms < 35_000 else 50_000_000)
+        self.assertLess(log[30][0], 5_000_000)
+        self.assertEqual(log[58][0], 24_000_000)
+        self.assertEqual(feedback.allowed, SAME_MACHINE_BITRATE)
+
+    def test_clock_jump_is_not_a_queue(self):
+        feedback = PathBitrate()
+        for step in range(400):
+            # Ten seconds in, this machine's clock jumps ahead by a minute.
+            feedback.add(abs_send_time=int(step * 50 * 262.144) & 0xFFFFFF,
+                         arrival_time_ms=10**12 + step * 50 + (60_000 if step > 200 else 0), payload_size=1200, ssrc=7)
+        self.assertEqual(feedback.allowed, SAME_MACHINE_BITRATE)
+
+    def test_figure_never_falls_below_the_floor(self):
+        feedback, _ = self.stream(20, lambda ms: 60_000)
+        self.assertGreaterEqual(feedback.allowed, PATH_FLOOR_BITRATE)
+
+
 class MovingVideo(VideoStreamTrack):
     def __init__(self):
         super().__init__()
@@ -470,6 +535,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(same_machine(peer))
             self.assertFalse(lift_same_machine_limit(peer))
             self.assertNotIsInstance(getattr(video, "_RTCRtpReceiver__remote_bitrate_estimator"), SameMachineBitrate)
+            # A path that is not this machine gets the limit that watches for a queue; audio is left alone.
+            self.assertEqual(open_video_bitrate(peer), (False, True))
+            self.assertIsInstance(getattr(video, "_RTCRtpReceiver__remote_bitrate_estimator"), PathBitrate)
+            self.assertNotIsInstance(getattr(audio, "_RTCRtpReceiver__remote_bitrate_estimator"), PathBitrate)
         finally:
             await peer.close()
 

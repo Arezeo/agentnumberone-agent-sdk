@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from sdk import Controls, Context, VERSION, MAX_BUFFER, MAX_TEXT_MESSAGE_BYTES, TEXT_CHANNEL, TEXT_FEATURE, agent_text, instruction_from
 from live_view import LiveView
-from low_delay import lift_same_machine_limit, release_frames_promptly
+from low_delay import open_video_bitrate, release_frames_promptly
 from timing import RunnerTiming
 from av import VideoFrame
 
@@ -117,8 +117,9 @@ class AgentSession:
         if self.pc.connectionState in ("closed", "failed", "disconnected"):
             await self.close()
         elif self.pc.connectionState == "connected" and not self.closed:
-            # The path is known only now: a browser on this machine needs no bitrate limit.
-            print(json.dumps(dict(state="video", promptFrames=self.prompt_frames, sameMachine=lift_same_machine_limit(self.pc))), flush=True)
+            # The path is known only now: how far to open the browser's bitrate depends on it.
+            same, opened = open_video_bitrate(self.pc)
+            print(json.dumps(dict(state="video", promptFrames=self.prompt_frames, sameMachine=same, openBitrate=opened)), flush=True)
 
     def on_track(self, track):
         if track.kind != "video":
