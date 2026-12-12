@@ -504,9 +504,14 @@ lets the video start at full bitrate instead of the browser's cautious ramp,
 and reports a limit far above the video ceiling (100 Mbit/s) so that a large
 frame's packets leave the browser close together.
 It decides this from the connected media path, not from the endpoint address,
-so a tunnel or TLS proxy in front of a local endpoint still counts as local,
-and an endpoint on another machine keeps normal congestion control. On connect
-it prints `{"state": "video", "promptFrames": true, "sameMachine": true|false}`.
+so a tunnel or TLS proxy in front of a local endpoint still counts as local.
+For a browser on another machine the endpoint starts
+with the same high limit, because aiortc's own estimate can stay under 2 Mbit/s
+for minutes on a link that carries far more. It lowers the limit only while
+packets wait in a queue on the way, and raises it again once the queue has
+drained. On a link slower than the page's ceiling the rate therefore moves up
+and down just below what the link carries. On connect it prints
+`{"state": "video", "promptFrames": true, "sameMachine": true|false, "openBitrate": true}`.
 A custom receiver built on aiortc should do the same; other WebRTC stacks
 usually release frames this way already.
 

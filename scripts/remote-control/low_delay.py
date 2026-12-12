@@ -16,13 +16,19 @@ Voxelcraft, 2026-12-10: about 3 frames a second and 0.3 s of delay for the first
    browser that starts low (Chromium: 0.3 Mbps) climbs over minutes and drops frames
    meanwhile. When the browser's video never leaves this machine there is no network to
    protect, so SameMachineBitrate allows a high rate from the first packet. A browser trusts
-   that figure only in its first seconds, which is why it has to come at once. Any other
-   path keeps aiortc's estimate. Only this side can tell: the page's address for the agent
-   may be a tunnel or a proxy, while the connected media path shows both ends.
+   that figure only in its first seconds, which is why it has to come at once. Only this
+   side can tell: the page's address for the agent may be a tunnel or a proxy, while the
+   connected media path shows both ends.
+
+   From another machine there is a network to protect, but aiortc's figure protects it far too
+   well: between a laptop and a GPU host 9 ms away it stayed at 0.2-2 Mbps for minutes
+   (2026-12-07). PathBitrate starts as high as on the same machine and comes down only while
+   packets really are queueing on the way. The page's own video ceiling is then the limit.
 
 Both reach into aiortc 1.15 internals (pinned in requirements.txt). If a different version
 keeps them elsewhere, each function leaves aiortc as it is and says so in its return value.
 """
+from collections import deque
 import ipaddress
 
 from aiortc.jitterbuffer import JitterBuffer, JitterFrame
@@ -31,6 +37,14 @@ from aiortc.jitterbuffer import JitterBuffer, JitterFrame
 # The browser also spaces a frame's packets by this figure: it sends about 63 kB at once and the rest of a
 # larger frame after a wait that was about 13 ms at 20 Mbps and about 5 ms at 100 Mbps.
 SAME_MACHINE_BITRATE = 100_000_000
+
+# PathBitrate. The wait in a queue on the way is measured over short windows. A window counts only its quickest
+# packet, so one late packet or an uneven Wi-Fi moment is not mistaken for a full link.
+PATH_FLOOR_BITRATE = 300_000
+_WINDOW_MS = 100
+_QUEUE_MS = 50
+_LONG_QUEUE_MS = 200
+_BASE_WINDOWS = 300
 
 _JITTER = "_RTCRtpReceiver__jitter_buffer"
 _ESTIMATOR = "_RTCRtpReceiver__remote_bitrate_estimator"
@@ -84,6 +98,90 @@ class SameMachineBitrate:
         return self.bitrate, list(self.ssrcs)
 
 
+class PathBitrate:
+    """Stands in for aiortc's bitrate estimator when the browser is on another machine.
+
+    Allows `bitrate` from the first packet. When every packet of two windows in a row (one, for
+    a long queue) waited longer than _QUEUE_MS beyond the quickest of the last 30 seconds, the
+    link is full: allow 85% of what is arriving, down to 30% for a long queue, so that it drains
+    in about a second. Once it has drained, allow 8% more a second; 20% past the rate that
+    filled the link, the link has probably changed: allow 50% more a second, up to `bitrate`.
+    It climbs there rather than jumps, so a wrong guess costs a short queue and not a stall."""
+
+    def __init__(self, bitrate=SAME_MACHINE_BITRATE, interval_ms=1000):
+        self.bitrate = bitrate
+        self.interval_ms = interval_ms
+        self.ssrcs = {}
+        self.allowed = bitrate
+        self.filled_at = None  # the arriving rate when the link was last full
+        self._restart()
+
+    def _restart(self):
+        """Forget all timing: the first packet, or a clock that jumped."""
+        self.sent = self.sent_ms = self.delay = None
+        self.window_at = self.window_delay = None
+        self.delays = deque(maxlen=_BASE_WINDOWS)
+        self.arrived = deque()
+        self.arrived_bytes = 0
+        self.full_windows = 0
+        self.queue = 0.0
+        self.lowered_at = self.raised_at = self.last_ms = None
+
+    def add(self, abs_send_time, arrival_time_ms, payload_size, ssrc):
+        now = arrival_time_ms
+        self.ssrcs[ssrc] = now
+        if self.sent is not None:
+            # 24 bits of 2^-18 s: the sender's clock wraps every 64 seconds.
+            step = ((abs_send_time - self.sent + (1 << 23)) & 0xFFFFFF) - (1 << 23)
+            delay = now - (self.sent_ms + step * 1000 / (1 << 18))
+            if abs(delay - self.delay) > 5000:
+                self._restart()
+        if self.sent is None:
+            self.sent, self.sent_ms = abs_send_time, 0.0
+            self.delay, self.window_at = now, now
+        else:
+            self.sent_ms += step * 1000 / (1 << 18)
+            self.sent, self.delay = abs_send_time, delay
+        self.window_delay = self.delay if self.window_delay is None else min(self.window_delay, self.delay)
+        self.arrived.append((now, payload_size))
+        self.arrived_bytes += payload_size
+        while now - self.arrived[0][0] > 1000:
+            self.arrived_bytes -= self.arrived.popleft()[1]
+        changed = False
+        if now - self.window_at >= _WINDOW_MS:
+            changed = self._window(now)
+            self.window_at, self.window_delay = now, None
+        if not changed and self.last_ms is not None and 0 <= now - self.last_ms < self.interval_ms:
+            return None
+        self.last_ms = now
+        return self.allowed, list(self.ssrcs)
+
+    def _window(self, now):
+        """Judge one finished window. True when the sender must hear the new figure at once."""
+        self.delays.append(self.window_delay)
+        before, self.queue = self.queue, self.window_delay - min(self.delays)
+        self.full_windows = self.full_windows + 1 if self.queue > _QUEUE_MS else 0
+        if self.full_windows >= 2 or self.queue > _LONG_QUEUE_MS:
+            self.raised_at = now
+            if self.lowered_at is not None and (now - self.lowered_at < 500 or self.queue < before):
+                return False  # the last step is still taking effect, or it is working
+            arriving = self.arrived_bytes * 8 * 1000 / max(_WINDOW_MS, now - self.arrived[0][0])
+            self.filled_at = arriving
+            share = max(.3, .9 - self.queue / 1000)
+            self.allowed = round(max(PATH_FLOOR_BITRATE, min(self.allowed, arriving * share)))
+            self.lowered_at = now
+            return True
+        if self.raised_at is None:
+            self.raised_at = now
+        if self.filled_at is not None and not self.full_windows:
+            growth = 1.5 if self.allowed > self.filled_at * 1.2 else 1.08
+            self.allowed = round(self.allowed * growth ** (min(1000, now - self.raised_at) / 1000))
+            self.raised_at = now
+            if self.allowed >= self.bitrate:
+                self.allowed, self.filled_at = self.bitrate, None
+        return False
+
+
 def _video_receivers(pc):
     return [transceiver.receiver for transceiver in pc.getTransceivers() if transceiver.kind == "video"]
 
@@ -129,17 +227,27 @@ def same_machine(pc):
         return False
 
 
+def _replace_estimator(pc, kind):
+    replaced = False
+    for receiver in _video_receivers(pc):
+        current = getattr(receiver, _ESTIMATOR, None)
+        if isinstance(current, kind):
+            replaced = True
+        elif callable(getattr(current, "add", None)):
+            setattr(receiver, _ESTIMATOR, kind())
+            replaced = True
+    return replaced
+
+
 def lift_same_machine_limit(pc):
     """Once connected: if the browser is on this machine, stop bitrate feedback from holding
     its video down. Returns True when the limit was lifted."""
-    if not same_machine(pc):
-        return False
-    lifted = False
-    for receiver in _video_receivers(pc):
-        current = getattr(receiver, _ESTIMATOR, None)
-        if isinstance(current, SameMachineBitrate):
-            lifted = True
-        elif callable(getattr(current, "add", None)):
-            setattr(receiver, _ESTIMATOR, SameMachineBitrate())
-            lifted = True
-    return lifted
+    return same_machine(pc) and _replace_estimator(pc, SameMachineBitrate)
+
+
+def open_video_bitrate(pc):
+    """Once connected: let the page's own video ceiling be the limit. Returns (same machine,
+    opened): the second is False when aiortc's estimate had to stay."""
+    if lift_same_machine_limit(pc):
+        return True, True
+    return False, _replace_estimator(pc, PathBitrate)
