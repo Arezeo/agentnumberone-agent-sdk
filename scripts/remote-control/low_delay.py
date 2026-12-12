@@ -25,7 +25,13 @@ Voxelcraft, 2026-12-10: about 3 frames a second and 0.3 s of delay for the first
    (2026-12-07). PathBitrate starts as high as on the same machine and comes down only while
    packets really are queueing on the way. The page's own video ceiling is then the limit.
 
-Both reach into aiortc 1.15 internals (pinned in requirements.txt). If a different version
+3. Frame size. aiortc's buffer holds 128 packets, about 150 kB. A larger frame can never be put
+   together: aiortc drops it and asks for a full picture, which is larger still, and the video
+   stops for good. Full pictures of a detailed game at 1280x720 took about 226 packets
+   (2026-12-11), so PromptJitterBuffer holds 1024. With that much room a packet that never
+   arrives could hold the video for a second, so it gives up on one after 0.3 s.
+
+These reach into aiortc 1.15 internals (pinned in requirements.txt). If a different version
 keeps them elsewhere, each function leaves aiortc as it is and says so in its return value.
 """
 from collections import deque
@@ -46,12 +52,39 @@ _QUEUE_MS = 50
 _LONG_QUEUE_MS = 200
 _BASE_WINDOWS = 300
 
+FRAME_PACKETS = 1024
+_LOST_AFTER = 27_000  # 0.3 s on the 90 kHz video clock
+
 _JITTER = "_RTCRtpReceiver__jitter_buffer"
 _ESTIMATOR = "_RTCRtpReceiver__remote_bitrate_estimator"
 
 
 class PromptJitterBuffer(JitterBuffer):
-    """aiortc's video frame buffer, releasing each frame on its last packet."""
+    """aiortc's video frame buffer, releasing each frame on its last packet, with room for large frames."""
+
+    def add(self, packet):
+        pli, frame = super().add(packet)
+        if frame is None and not pli and self._give_up(packet.timestamp):
+            return True, self._remove_frame(packet.sequence_number)
+        return pli, frame
+
+    def _give_up(self, newest):
+        """Drop the frame whose missing packet holds back 0.3 s of video. True when one was dropped."""
+        missing = None
+        for count in range(self.capacity):
+            packet = self._packets[(self._origin + count) % self._capacity]
+            if packet is None:
+                missing = count if missing is None else missing
+            else:
+                waited = (newest - packet.timestamp) & 0xFFFFFFFF
+                if not _LOST_AFTER < waited < 1 << 31:
+                    return False
+                if missing is not None:
+                    break
+        else:
+            return False
+        self.smart_remove(missing + 1)
+        return True
 
     def _remove_frame(self, sequence_number):
         while True:
@@ -194,7 +227,7 @@ def release_frames_promptly(pc):
         if isinstance(current, PromptJitterBuffer):
             count += 1
         elif isinstance(current, JitterBuffer):
-            setattr(receiver, _JITTER, PromptJitterBuffer(capacity=current.capacity, is_video=True))
+            setattr(receiver, _JITTER, PromptJitterBuffer(capacity=max(FRAME_PACKETS, current.capacity), is_video=True))
             count += 1
     return count
 

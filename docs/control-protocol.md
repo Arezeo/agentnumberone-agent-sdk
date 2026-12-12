@@ -512,6 +512,10 @@ packets wait in a queue on the way, and raises it again once the queue has
 drained. On a link slower than the page's ceiling the rate therefore moves up
 and down just below what the link carries. On connect it prints
 `{"state": "video", "promptFrames": true, "sameMachine": true|false, "openBitrate": true}`.
+It also gives aiortc's frame buffer room for 1,024 packets. The stock 128 holds
+about 150 kB, and one larger frame stops the video for good: each full picture
+it then asks for is too large as well. A packet that never arrives holds the
+video for at most 0.3 s.
 A custom receiver built on aiortc should do the same; other WebRTC stacks
 usually release frames this way already.
 
