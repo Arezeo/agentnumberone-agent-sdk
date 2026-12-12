@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "remote
 from sdk import Controls, Context, VERSION, agent_text, instruction_from, model_round_trip_ms
 from agent import AgentSession, make_app, origin
 from live_view import LiveView, png
-from low_delay import PATH_FLOOR_BITRATE, PathBitrate, PromptJitterBuffer, SameMachineBitrate, SAME_MACHINE_BITRATE, lift_same_machine_limit, open_video_bitrate, release_frames_promptly, same_machine
+from low_delay import FRAME_PACKETS, PATH_FLOOR_BITRATE, PathBitrate, PromptJitterBuffer, SameMachineBitrate, SAME_MACHINE_BITRATE, lift_same_machine_limit, open_video_bitrate, release_frames_promptly, same_machine
 from timing import RunnerTiming
 import av
 from aiohttp.test_utils import TestClient, TestServer
@@ -241,6 +241,32 @@ class LowDelayTests(unittest.TestCase):
         self.assertEqual(buffer.add(video_packet(5, 4000, b"", marker=1)), (False, None))
         frame = buffer.add(video_packet(6, 7000, b"c", marker=1))[1]
         self.assertEqual((frame.data, frame.timestamp), (b"c", 7000))
+
+    def test_frame_larger_than_the_stock_buffer_is_put_together(self):
+        # A full picture of a detailed game took about 226 packets; aiortc's buffer holds 128.
+        # There only the tail of the frame comes out, and aiortc asks for another full picture.
+        for size, whole in ((128, False), (FRAME_PACKETS, True)):
+            buffer = PromptJitterBuffer(capacity=size, is_video=True)
+            results = [buffer.add(video_packet(index, 1000, b"x", marker=int(index == 225))) for index in range(226)]
+            self.assertEqual(len(results[-1][1].data) == 226, whole)
+            self.assertEqual(any(pli for pli, _ in results), not whole)
+
+    def test_lost_packet_holds_the_video_for_a_third_of_a_second_at_most(self):
+        buffer = PromptJitterBuffer(capacity=FRAME_PACKETS, is_video=True)
+        sequence, arrived, asked = 65500, [], []
+        for number in range(40):
+            for index in range(10):
+                # Both counters wrap in this run. One packet of frame 10 never arrives.
+                if (number, index) != (10, 5):
+                    pli, frame = buffer.add(video_packet(sequence & 0xFFFF, (2**32 - 30_000 + number * 3000) & 0xFFFFFFFF, b"x", marker=int(index == 9)))
+                    if pli:
+                        asked.append(number)
+                    if frame:
+                        arrived.append((number, (frame.timestamp - 2**32 + 30_000 & 0xFFFFFFFF) // 3000))
+                sequence += 1
+        self.assertEqual([frame for _, frame in arrived], [n for n in range(40) if n != 10])
+        self.assertEqual(asked, [20])
+        self.assertEqual(arrived[-1], (39, 39))
 
     def test_same_machine_feedback_allows_a_high_rate_from_the_first_packet(self):
         # The browser spaces a frame's packets by this figure, so it stays well clear of the page's 8 Mbps video ceiling.
@@ -530,6 +556,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(release_frames_promptly(peer), 1)
             audio, video = (transceiver.receiver for transceiver in peer.getTransceivers())
             self.assertNotIsInstance(getattr(audio, "_RTCRtpReceiver__jitter_buffer"), PromptJitterBuffer)
+            self.assertEqual(getattr(video, "_RTCRtpReceiver__jitter_buffer").capacity, FRAME_PACKETS)
             self.assertIsInstance(getattr(video, "_RTCRtpReceiver__jitter_buffer"), PromptJitterBuffer)
             # No path yet: it is not known to be this machine, so aiortc's estimate stays.
             self.assertFalse(same_machine(peer))
