@@ -24,6 +24,8 @@ SLICE_SECONDS = 1 / 30
 TURN_SECONDS = 6 * SLICE_SECONDS
 MAX_FRAME_AGE = 0.55
 FRAME_SECONDS = 1 / 30
+# The game page lets go of a held key or button 2 s after its last keyDown/mouseDown.
+HOLD_REFRESH = 1.0
 # Before the first measured encode, assume this much time to encode one frame.
 DEFAULT_ENCODE_MS = 20
 KEYS = {
@@ -123,6 +125,12 @@ class LocalSash:
         return thought, slices, (time.monotonic() - prepared) * 1000
 
 
+def only_instruction_changed(previous, current):
+    """The runner's observation context is (session, epoch, task, instruction id)."""
+    return (isinstance(previous, tuple) and isinstance(current, tuple)
+            and len(previous) == len(current) == 4 and previous[:3] == current[:3])
+
+
 @dataclass
 class Batch:
     slices: list
@@ -163,6 +171,8 @@ class LuminePolicy:
         self.last_start = None
         self.keys = set()
         self.buttons = set()
+        self.sent = {}  # when each held key or button was last sent
+        self.hold_until = None
         self.x = self.y = 0.5
 
     def decide(self, frame, controls):
@@ -171,7 +181,11 @@ class LuminePolicy:
         if self.context != context:
             if self.job is not None or self.ready is not None or self.batch is not None:
                 log("lumine_context_retired", pending=self.job is not None)
-            self.release(controls)
+            if only_instruction_changed(self.context, context):
+                # Keep driving while SASH takes the new instruction, but not for long without an answer.
+                self.hold_until = now + HOLD_REFRESH
+            else:
+                self.release(controls)
             self.context = context
             self.reset = True
             self.last_frame = 0
@@ -194,6 +208,7 @@ class LuminePolicy:
                 self.release(controls)
                 log("lumine_output_discarded", reason="expired_before_dispatch")
             else:
+                self.hold_until = None
                 self.batch = Batch(slices, now)
                 controls.decision(observed, timing["inference_ms"], encode_ms=timing["encode_ms"],
                                   wait_ms=(now - timing["ready_at"]) * 1000)
@@ -202,6 +217,8 @@ class LuminePolicy:
                 log("lumine_batch", observation_age_ms=round((now - observed) * 1000, 1),
                     cycle_ms=None if self.last_start is None else round((now - self.last_start) * 1000, 1))
                 self.last_start = now
+        if self.hold_until is not None and now >= self.hold_until:
+            self.release(controls)
         if self.batch is not None:
             self.dispatch(controls, now)
 
@@ -299,6 +316,18 @@ class LuminePolicy:
         batch.index = due + 1
         self.apply(controls, motion, keys)
 
+    def hold(self, kind, held, wanted, down, up):
+        """Press, release, and repeat what stays down before the page's lease ends."""
+        now = self.clock()
+        for name in sorted(held - wanted):
+            up(name)
+            self.sent.pop((kind, name), None)
+        for name in sorted(wanted):
+            if name not in held or now - self.sent.get((kind, name), 0) >= HOLD_REFRESH:
+                down(name)
+                self.sent[kind, name] = now
+        return wanted
+
     def apply(self, controls, motion, keys):
         dx, dy, wheel = motion
         if dx or dy:
@@ -316,23 +345,19 @@ class LuminePolicy:
         next_keys = set(sorted(next_keys)[:12])
         next_buttons = {BUTTONS[key] for key in keys if key in BUTTONS}
         if {"keyUp", "keyDown"} <= controls.capabilities:
-            for key in sorted(self.keys - next_keys):
-                controls.keyUp(key)
-            for key in sorted(next_keys - self.keys):
-                controls.keyDown(key)
-            self.keys = next_keys
+            self.keys = self.hold("key", self.keys, next_keys, controls.keyDown, controls.keyUp)
         if {"mouseUp", "mouseDown"} <= controls.capabilities:
-            for button in sorted(self.buttons - next_buttons):
-                controls.mouseUp(self.x, self.y, button)
-            for button in sorted(next_buttons - self.buttons):
-                controls.mouseDown(self.x, self.y, button)
-            self.buttons = next_buttons
+            self.buttons = self.hold("button", self.buttons, next_buttons,
+                                     lambda button: controls.mouseDown(self.x, self.y, button),
+                                     lambda button: controls.mouseUp(self.x, self.y, button))
 
     def release(self, controls):
+        self.hold_until = None
         if (self.keys or self.buttons) and "releaseAll" in controls.capabilities:
             controls.releaseAll()
             self.keys.clear()
             self.buttons.clear()
+            self.sent.clear()
         else:
             self.apply(controls, (0, 0, 0), [])
 

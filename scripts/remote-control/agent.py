@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sdk import Controls, Context, VERSION, MAX_BUFFER, MAX_TEXT_MESSAGE_BYTES, TEXT_CHANNEL, TEXT_FEATURE, agent_text, instruction_from
 from live_view import LiveView
 from low_delay import open_video_bitrate, release_frames_promptly
+from public_port import announce, public_address
 from timing import RunnerTiming
 from av import VideoFrame
 
@@ -478,7 +479,12 @@ def main():
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--ice-servers", default="[]", help="JSON RTCIceServer list; prefer an environment-configured file for secrets.")
+    parser.add_argument("--udp-port", type=int, help="Local UDP port for video and controls; use with --public-address.")
+    parser.add_argument("--public-address", type=public_address,
+                        help="IPv4:PORT that reaches --udp-port from outside, for a host behind a port map.")
     args = parser.parse_args()
+    if (args.udp_port is None) != (args.public_address is None) or not 1 <= (args.udp_port or 1) <= 65535:
+        parser.error("Use --udp-port (1 to 65535) and --public-address together.")
     if not 0 <= args.decision_interval_ms <= 60000:
         parser.error("--decision-interval-ms must be between 0 and 60000.")
     if not 1 <= args.inference_timeout_ms <= 120000:
@@ -496,6 +502,8 @@ def main():
     token = os.environ.get("ARENA_CONTROL_TOKEN") or secrets.token_urlsafe(24)
     if len(token) < 24:
         parser.error("ARENA_CONTROL_TOKEN must contain at least 24 characters.")
+    if args.public_address:
+        announce(args.udp_port, args.public_address)
     ice = [RTCIceServer(**value) for value in json.loads(args.ice_servers)]
     app = make_app(args.origin, token, load_policy(args.policy), ice, args.inference_timeout_ms,
                    args.decision_interval_ms, args.max_frame_age_ms, args.live_view, args.repeat_latest_frame,
