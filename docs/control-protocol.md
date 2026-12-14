@@ -68,6 +68,11 @@ TURN requires provisioned operator credentials. STUN alone cannot connect every
 NAT/firewall combination. Do not put reusable TURN credentials in public client
 code or shell history. WebSocket TLS and WebRTC ICE reachability are separate.
 
+On a rented GPU host behind a port map, open one UDP port when you create the
+machine and tell the runner both sides of it. For local port 5000 reached from
+outside at `203.0.113.5:41234`, add `--udp-port 5000 --public-address 203.0.113.5:41234`.
+Video and controls then go straight to that port, with no TURN server.
+
 ### Register a runner for verified Online Match
 
 For the CrossRoad pilot, launch the SDK or GameScaling WebRTC runner with a
@@ -254,6 +259,7 @@ unsupported capabilities, oversized payloads, full queues and missed deadlines.
 An input expiry is an admission deadline, at most one second ahead of the
 browser clock and never after the task deadline. The Python client uses 500 ms.
 Held keys/buttons have a separate two-second safety lease capped by task expiry.
+To keep holding, send `keyDown` or `mouseDown` again within the two seconds.
 Drags must complete before task expiry. Task changes, owner changes, disconnect,
 video loss, page hiding and stop release held inputs and cancel pending work.
 There is no successful-action application acknowledgement or request/response

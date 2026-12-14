@@ -6,7 +6,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "remote-control"))
 from sdk import Controls
 
-from policy_lumine import LuminePolicy, loopback_url
+from policy_lumine import Batch, LuminePolicy, loopback_url
 
 CAPABILITIES = {"keyDown", "keyUp", "releaseAll", "moveTo", "mouseMove", "mouseDown", "mouseUp"}
 UP = [((0, 0, 0), ["up"])] + [((0, 0, 0), [])] * 5
@@ -68,6 +68,43 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(current.actions, [])
         self.assertEqual(current.texts, [])
         self.assertEqual(self.worker.jobs[1][0], (2, "Cross a different lane.", True))
+
+    def test_held_input_is_repeated_before_the_page_lets_go(self):
+        self.policy.context, held = "first", [((0, 0, 0), ["w", "LMB"])] * 6
+        sent = []
+        for frame in range(1, 36):
+            if self.policy.batch is None or self.now >= self.policy.batch.start + .19:
+                self.policy.batch = Batch(held, self.now)
+            sent += [(round(self.now - 10, 1), a["type"], a.get("key") or a.get("button"))
+                     for a in self.tick(frame, self.now).actions]
+            self.now += .1
+        for kind, name in (("keyDown", "KeyW"), ("mouseDown", "left")):
+            times = [at for at, *rest in sent if rest == [kind, name]]
+            self.assertEqual(times[0], 0)
+            self.assertGreaterEqual(len(times), 3)
+            self.assertLess(max(b - a for a, b in zip(times, times[1:])), 2, "the page's lease is 2 s")
+            self.assertLess(len(times), 6, "repeated about once a second, not on every slice")
+        self.assertFalse([s for s in sent if s[1].endswith("Up") or s[1] == "releaseAll"])
+        released = Controls(CAPABILITIES)
+        self.policy.apply(released, (0, 0, 0), [])
+        self.assertEqual([a["type"] for a in released.actions], ["keyUp", "mouseUp"])
+
+    def test_an_operator_message_keeps_held_keys_but_a_new_task_releases_them(self):
+        before, message, task = ("s", 1, "task", None), ("s", 1, "task", 7), ("s", 2, "other", 7)
+        self.policy.context, self.policy.keys = before, {"KeyW"}
+        self.policy.sent = {("key", "KeyW"): self.now}
+        self.assertEqual(self.tick(1, self.now, message, "Go left.").actions, [])
+        self.assertEqual(self.policy.keys, {"KeyW"})
+        self.assertEqual(self.worker.jobs[0][0], (1, "Go left.", True))
+        self.assertEqual([a["type"] for a in self.tick(1, self.now, task).actions], ["releaseAll"])
+
+    def test_keys_kept_over_a_message_are_released_when_no_answer_comes(self):
+        self.policy.context, self.policy.keys = ("s", 1, "task", None), {"KeyW"}
+        self.tick(1, self.now, ("s", 1, "task", 7))
+        self.now += .9
+        self.assertEqual(self.tick(1, 10, ("s", 1, "task", 7)).actions, [])
+        self.now += .2
+        self.assertEqual([a["type"] for a in self.tick(1, 10, ("s", 1, "task", 7)).actions], ["releaseAll"])
 
     def test_next_frame_is_encoded_while_sash_runs_and_skips_the_encode(self):
         self.tick(1, 10)

@@ -1,4 +1,7 @@
 aiortc>=1.9
+# Newer ones break aiortc's handshake with Chrome; see scripts/remote-control/requirements.txt
+pyOpenSSL==26.4.0
+cryptography==50.0.2
 aiohttp>=3.9
 av>=12
 pillow>=10
